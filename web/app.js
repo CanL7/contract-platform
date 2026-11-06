@@ -1,0 +1,666 @@
+const $ = (selector) => document.querySelector(selector);
+const $$ = (selector) => Array.from(document.querySelectorAll(selector));
+
+const state = {
+  view: 'documents',
+  health: null,
+  fields: [],
+  models: [],
+  documents: [],
+  rules: [],
+  selectedId: null,
+  currentDoc: null,
+  extraction: null,
+  editingRule: null
+};
+
+const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
+const STATUS_LABEL = { active: '已启用', draft: '草稿', disabled: '已停用' };
+
+function esc(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[char]));
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, options);
+  const isJson = (response.headers.get('content-type') || '').includes('application/json');
+  const body = isJson ? await response.json() : await response.text();
+  if (!response.ok) {
+    throw new Error(body?.error?.message || body?.detail || `请求失败（HTTP ${response.status}）`);
+  }
+  return body;
+}
+
+function fmtDate(value) {
+  if (!value) return '—';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  const pad = (num) => String(num).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function showNotice(selector, kind, text) {
+  const node = $(selector);
+  if (!node) return;
+  node.hidden = false;
+  node.className = `notice ${kind || ''}`;
+  node.textContent = text;
+}
+
+function hideNotice(selector) {
+  const node = $(selector);
+  if (node) node.hidden = true;
+}
+
+let toastTimer = null;
+function toast(text, kind = '') {
+  const node = $('#toast');
+  node.textContent = text;
+  node.className = `toast ${kind}`;
+  node.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { node.hidden = true; }, 3600);
+}
+
+/* ---------- 启动 ---------- */
+
+async function init() {
+  bindGlobal();
+  await Promise.all([loadHealth(), loadRules()]);
+  await loadDocuments(true);
+  const initial = location.hash.slice(1);
+  if (['documents', 'rules', 'settings'].includes(initial) && initial !== 'documents') {
+    showView(initial);
+  }
+}
+
+async function loadHealth() {
+  try {
+    const health = await api('/api/health');
+    state.health = health;
+    state.fields = health.fields || [];
+    state.models = health.models || [];
+    fillModels(health.defaultModel);
+  } catch (error) {
+    toast(`无法连接服务：${error.message}`, 'err');
+  }
+}
+
+function fillModels(defaultModel) {
+  const select = $('#extractModel');
+  select.innerHTML = state.models.map((model) => {
+    const suffix = model.available ? '' : '（未配置 Key）';
+    return `<option value="${esc(model.alias)}">${esc(model.label)}${suffix}</option>`;
+  }).join('');
+  if (defaultModel && state.models.some((model) => model.alias === defaultModel)) {
+    select.value = defaultModel;
+  }
+}
+
+function bindGlobal() {
+  $$('[data-view]').forEach((button) => {
+    button.addEventListener('click', () => showView(button.dataset.view));
+  });
+  $('#fileInput').addEventListener('change', (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (file) uploadAndExtract(file);
+  });
+  $('#modalClose').addEventListener('click', closeModal);
+  $('#modalCancel').addEventListener('click', closeModal);
+  $('#modalSave').addEventListener('click', saveRule);
+  $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
+  $('#ruleStatusFilter').addEventListener('change', loadRules);
+  $('#importBtn').addEventListener('click', importRules);
+  $('#searchBtn').addEventListener('click', searchRules);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeModal();
+  });
+}
+
+function showView(view) {
+  state.view = view;
+  $$('.view').forEach((section) => { section.hidden = section.id !== `${view}View`; });
+  $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
+  if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
+  if (view === 'documents') loadDocuments(false);
+  if (view === 'rules') loadRules();
+  if (view === 'settings') loadSettings();
+}
+
+/* ---------- 卷宗 ---------- */
+
+async function loadDocuments(autoSelect) {
+  try {
+    const data = await api('/api/documents');
+    state.documents = data.documents || [];
+    renderRegister();
+    if (autoSelect && !state.selectedId && state.documents.length) {
+      openDocument(state.documents[0].id);
+    }
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+function renderRegister() {
+  const list = $('#docList');
+  const docs = state.documents;
+  $('#docCount').textContent = `${docs.length} 份`;
+
+  if (!docs.length) {
+    list.innerHTML = '<div class="register-empty">还没有合同。上传一份 PDF、Word 或文本，右侧会生成抽取结果。</div>';
+    return;
+  }
+  list.innerHTML = docs.map((doc) => {
+    const total = state.fields.length || 12;
+    const quality = doc.latest
+      ? (doc.latest.missing
+        ? `缺 ${doc.latest.missing} 项`
+        : `${doc.latest.fields}/${total}`)
+      : '未抽取';
+    const qualityClass = doc.latest ? (doc.latest.missing ? 'warn' : 'ok') : 'idle';
+    return `
+    <button class="doc-row ${doc.id === state.selectedId ? 'selected' : ''}" data-id="${esc(doc.id)}" type="button">
+      <span class="kind">${esc(KIND_LABEL[doc.kind] || doc.kind)} · <span class="quality ${qualityClass}">${esc(quality)}</span></span>
+      <span class="name">${esc(doc.filename)}</span>
+      <span class="meta">
+        <span class="pages">${doc.pages} 页</span>
+        <span>${doc.chars} 字</span>
+        <span>${doc.runs} 次抽取</span>
+        <span>${fmtDate(doc.createdAt)}</span>
+      </span>
+    </button>`;
+  }).join('');
+
+  list.querySelectorAll('.doc-row').forEach((row) => {
+    row.addEventListener('click', () => openDocument(row.dataset.id));
+    row.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') openDocument(row.dataset.id);
+    });
+  });
+}
+
+function selectRow(documentId) {
+  state.selectedId = documentId;
+  $$('.doc-row').forEach((row) => row.classList.toggle('selected', row.dataset.id === documentId));
+}
+
+async function openDocument(documentId) {
+  try {
+    const data = await api(`/api/documents/${documentId}`);
+    selectRow(documentId);
+    renderDetail(data.document, data.extractions?.[0] || null);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+async function removeDocument(documentId) {
+  if (!window.confirm('删除后原始文件与抽取记录都会移除，确定继续？')) return;
+  try {
+    await api(`/api/documents/${documentId}`, { method: 'DELETE' });
+    if (state.selectedId === documentId) {
+      state.selectedId = null;
+      renderPaneEmpty();
+    }
+    await loadDocuments(false);
+    toast('已删除');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+async function uploadAndExtract(file) {
+  const model = $('#extractModel').value;
+  toast(`正在上传「${file.name}」…`);
+  try {
+    const form = new FormData();
+    form.append('file', file);
+    const uploaded = await api('/api/documents', { method: 'POST', body: form });
+    toast('解析完成，正在抽取字段…');
+    const result = await api(`/api/documents/${uploaded.document.id}/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model })
+    });
+    showView('documents');
+    selectRow(uploaded.document.id);
+    renderDetail(uploaded.document, result.extraction);
+    await loadDocuments(false);
+    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+function renderPaneEmpty() {
+  $('#detailPane').innerHTML = `
+    <div class="pane-empty">
+      <h2>选一份合同，或者上传新的</h2>
+      <p>抽取结果会把每个字段和原文摆在一起，复核时不用在文档和表单之间来回切。</p>
+      <ol>
+        <li>上传 PDF、Word 或文本，平台自动分块。</li>
+        <li>规则库按条款检索，命中后注入本次抽取。</li>
+        <li>每个字段带原文引用，引用会回查，查不到就丢弃。</li>
+      </ol>
+    </div>`;
+}
+
+function renderDetail(doc, extraction) {
+  state.currentDoc = doc;
+  state.extraction = extraction;
+  const pane = $('#detailPane');
+
+  const facts = [
+    `<span>${esc(KIND_LABEL[doc.kind] || doc.kind)}</span>`,
+    `<span><span class="num">${doc.pages}</span> 页</span>`,
+    `<span><span class="num">${doc.chars}</span> 字</span>`
+  ];
+  if (extraction) {
+    facts.push(`<span>抽取于 <span class="num">${fmtDate(extraction.createdAt)}</span></span>`);
+    facts.push(`<span>模型 <span class="num">${esc(extraction.modelUsed)}</span></span>`);
+    facts.push(`<span><span class="num">${(extraction.latencyMs / 1000).toFixed(1)}</span> 秒</span>`);
+    if (extraction.fallback) facts.push('<span>已回退模型</span>');
+  }
+
+  const head = `
+    <div class="doc-head">
+      <h2>${esc(doc.filename)}</h2>
+      <div class="facts">${facts.join('')}</div>
+      <div class="doc-actions">
+        <button class="button primary" id="runBtn" type="button">${extraction ? '重新抽取' : '开始抽取'}</button>
+        ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
+        ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
+        <button class="button ghost" id="deleteBtn" type="button">删除</button>
+      </div>
+    </div>`;
+
+  if (!extraction) {
+    pane.innerHTML = `${head}
+      <div class="pane-empty" style="margin-top: 42px">
+        <p>这份合同还没有抽取记录。选择模型后开始，云端通常 6–20 秒，本地模型约 30 秒。</p>
+      </div>`;
+    $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
+    $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
+    return;
+  }
+
+  const fields = extraction.fields || {};
+  const rows = state.fields.map((field, index) => {
+    const item = fields[field.key];
+    const delay = Math.min(index * 24, 240);
+    if (!item) {
+      return `<div class="proof-row" style="animation-delay:${delay}ms">
+        <div class="field-label">${esc(field.label)}</div>
+        <div class="field-value missing">未在合同中找到</div>
+      </div>`;
+    }
+    const page = item.page ? `<span class="pagemark">第 ${item.page} 页</span>` : '';
+    const quote = item.quote
+      ? `<details><summary>原文</summary><div class="quote">${esc(item.quote)}</div></details>`
+      : '';
+    return `<div class="proof-row" style="animation-delay:${delay}ms">
+      <div class="field-label">${esc(item.label || field.label)}</div>
+      <div>
+        <div class="field-value">${esc(item.value)}${page}</div>
+        ${quote}
+      </div>
+    </div>`;
+  }).join('');
+
+  const notes = [];
+  const stats = extraction.stats || {};
+  const missing = extraction.missing || [];
+  const total = state.fields.length || 12;
+  const missingLabels = missing.map((key) => state.fields.find((field) => field.key === key)?.label || key);
+  notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
+    ${missing.length
+      ? `字段 ${total - missing.length}/${total}，缺失：${esc(missingLabels.join('、'))}`
+      : `字段 ${total}/${total}，全部找到`}</div>`);
+  notes.push(`<div class="note-item ${stats.verified === stats.hits ? 'ok' : ''}"><span class="note-title">回查</span>
+    命中 ${stats.hits ?? 0} 条候选，${stats.verified ?? 0} 条通过原文核对。</div>`);
+  if (extraction.fallback) {
+    notes.push(`<div class="note-item warn"><span class="note-title">模型</span>
+      请求的 ${esc(extraction.modelRequested)} 不可用，已回退到 ${esc(extraction.modelUsed)}。</div>`);
+  }
+  (extraction.warnings || []).forEach((warning) => {
+    notes.push(`<div class="note-item warn"><span class="note-title">提示</span>${esc(warning)}</div>`);
+  });
+  if (extraction.rejected?.length) {
+    notes.push(`<div class="note-item warn"><span class="note-title">丢弃</span>
+      ${extraction.rejected.length} 条引用在原文中核对不到：${esc(extraction.rejected.map((item) => item.key).join('、'))}</div>`);
+  }
+  if (extraction.rules?.length) {
+    notes.push(`<div class="note-item"><span class="note-title">规则</span>
+      ${esc(extraction.rules.map((rule) => rule.title).join('、'))}</div>`);
+  }
+
+  const reviewInputs = state.fields.map((field) => `
+    <label>${esc(field.label)}
+      <input data-field="${esc(field.key)}" value="${esc(fields[field.key]?.value || '')}" placeholder="留空表示合同中不存在" />
+    </label>`).join('');
+
+  pane.innerHTML = `${head}
+    <div class="result-layout">
+      <div>
+        <div class="section-label">字段与原文</div>
+        <div class="proof-list">${rows}</div>
+      </div>
+      <aside class="margin-notes">
+        <div class="section-label">边注</div>
+        ${notes.join('')}
+      </aside>
+    </div>
+    <div class="review-block">
+      <div class="section-label">人工复核</div>
+      <div class="review-grid">${reviewInputs}</div>
+      <textarea id="reviewNote" rows="2" placeholder="复核说明（可选）"></textarea>
+      <div class="review-actions">
+        <span class="hint">只有改动过的字段会被保存；留空表示合同中不存在。</span>
+        <button class="button ghost" id="resetReview" type="button">还原</button>
+        <button class="button primary" id="saveReview" type="button">保存复核</button>
+      </div>
+    </div>`;
+
+  $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
+  $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
+  $('#exportXlsx').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=xlsx`; });
+  $('#exportJson').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=json`; });
+  $('#resetReview').addEventListener('click', () => renderDetail(doc, extraction));
+  $('#saveReview').addEventListener('click', saveReview);
+}
+
+async function rerunExtraction(documentId) {
+  const model = $('#extractModel').value;
+  toast('正在重新抽取…');
+  try {
+    const result = await api(`/api/documents/${documentId}/extract`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model })
+    });
+    renderDetail(state.currentDoc, result.extraction);
+    await loadDocuments(false);
+    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+async function saveReview() {
+  const extraction = state.extraction;
+  if (!extraction) return;
+  const corrections = {};
+  $$('#detailPane [data-field]').forEach((input) => {
+    const key = input.dataset.field;
+    const original = extraction.fields?.[key]?.value || '';
+    const value = input.value.trim();
+    if (value !== original.trim()) corrections[key] = value;
+  });
+  if (!Object.keys(corrections).length) {
+    toast('没有修改需要保存');
+    return;
+  }
+  try {
+    const result = await api(`/api/extractions/${extraction.id}/review`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ corrections, note: $('#reviewNote')?.value.trim() || '' })
+    });
+    renderDetail(state.currentDoc, result.extraction);
+    toast(`已保存 ${Object.keys(corrections).length} 项修改`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+/* ---------- 规则 ---------- */
+
+async function loadRules() {
+  try {
+    const status = $('#ruleStatusFilter')?.value || '';
+    const data = await api(`/api/rules${status ? `?status=${status}` : ''}`);
+    state.rules = data.rules || [];
+    renderRules();
+    const activeCount = state.rules.filter((rule) => rule.status === 'active').length;
+    if ($('#ruleCount')) $('#ruleCount').textContent = activeCount;
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+function renderRules() {
+  const list = $('#ruleList');
+  $('#ruleSummary').textContent = `${state.rules.length} 条`;
+  if (!state.rules.length) {
+    list.innerHTML = '<div class="register-empty">没有规则。新建或导入后，抽取时会按条款检索并注入。</div>';
+    return;
+  }
+  list.innerHTML = state.rules.map((rule) => `
+    <div class="rule-row">
+      <div>
+        <div class="title">${esc(rule.title)}</div>
+        <div class="content">${esc(rule.content)}</div>
+        <div class="tags">
+          <span>${esc(rule.scope || 'general')}</span>
+          ${(rule.fields || []).map((field) => `<span>${esc(field)}</span>`).join('')}
+          ${rule.source?.note ? `<span>${esc(rule.source.note)}</span>` : ''}
+        </div>
+      </div>
+      <div><span class="state ${esc(rule.status)}">${esc(STATUS_LABEL[rule.status] || rule.status)}</span></div>
+      <div class="priority">${rule.priority}</div>
+      <div class="rule-actions">
+        <button data-act="toggle" data-id="${esc(rule.id)}" type="button">${rule.status === 'active' ? '停用' : '启用'}</button>
+        <button data-act="edit" data-id="${esc(rule.id)}" type="button">编辑</button>
+        <button data-act="delete" data-id="${esc(rule.id)}" type="button">删除</button>
+      </div>
+    </div>`).join('');
+
+  list.querySelectorAll('[data-act]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const rule = state.rules.find((item) => item.id === button.dataset.id);
+      if (!rule) return;
+      if (button.dataset.act === 'edit') openRuleModal(rule);
+      if (button.dataset.act === 'delete') deleteRule(rule.id);
+      if (button.dataset.act === 'toggle') toggleRule(rule);
+    });
+  });
+}
+
+async function toggleRule(rule) {
+  try {
+    await api(`/api/rules/${rule.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: rule.status === 'active' ? 'disabled' : 'active' })
+    });
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+async function deleteRule(ruleId) {
+  if (!window.confirm('确定删除这条规则？')) return;
+  try {
+    await api(`/api/rules/${ruleId}`, { method: 'DELETE' });
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+function openRuleModal(rule) {
+  state.editingRule = rule;
+  $('#modalTitle').textContent = rule ? '编辑规则' : '新建规则';
+  $('#ruleTitle').value = rule?.title || '';
+  $('#ruleContent').value = rule?.content || '';
+  $('#ruleScope').value = rule?.scope || 'general';
+  $('#ruleStatus').value = rule?.status || 'draft';
+  $('#rulePriority').value = rule?.priority ?? 50;
+  $('#ruleSource').value = rule?.source?.url || rule?.source?.note || '';
+  $('#ruleFields').innerHTML = state.fields.map((field) => `
+    <label><input type="checkbox" value="${esc(field.key)}" ${(rule?.fields || []).includes(field.key) ? 'checked' : ''} />${esc(field.label)}</label>
+  `).join('');
+  $('#modal').hidden = false;
+}
+
+function closeModal() {
+  $('#modal').hidden = true;
+  state.editingRule = null;
+}
+
+async function saveRule() {
+  const fields = $$('#ruleFields input:checked').map((input) => input.value);
+  const sourceText = $('#ruleSource').value.trim();
+  const payload = {
+    title: $('#ruleTitle').value.trim(),
+    content: $('#ruleContent').value.trim(),
+    scope: $('#ruleScope').value,
+    status: $('#ruleStatus').value,
+    priority: Number($('#rulePriority').value) || 50,
+    fields,
+    source: sourceText ? { type: 'manual', note: sourceText } : { type: 'manual' }
+  };
+  if (!payload.content) {
+    showNotice('#ruleNotice', 'err', '规则内容不能为空');
+    return;
+  }
+  try {
+    if (state.editingRule) {
+      await api(`/api/rules/${state.editingRule.id}`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+    } else {
+      await api('/api/rules', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+    }
+    closeModal();
+    hideNotice('#ruleNotice');
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+async function importRules() {
+  const text = $('#importText').value.trim();
+  if (!text) {
+    showNotice('#ruleNotice', 'err', '请先粘贴规则文本');
+    return;
+  }
+  const source = $('#importSource').value.trim();
+  try {
+    const result = await api('/api/rules/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        scope: 'general',
+        fields: [],
+        source: source ? { type: 'manual', note: source } : { type: 'manual' }
+      })
+    });
+    $('#importText').value = '';
+    showNotice('#ruleNotice', '', `已导入 ${result.count} 条草稿，确认后启用`);
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+async function searchRules() {
+  const text = $('#searchText').value.trim();
+  if (!text) {
+    showNotice('#ruleNotice', 'err', '请先输入要测试的条款');
+    return;
+  }
+  try {
+    const result = await api('/api/rules/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, limit: 5 })
+    });
+    const box = $('#searchResult');
+    if (!result.rules.length) {
+      box.innerHTML = '<div class="search-hit">没有命中启用中的规则。</div>';
+      return;
+    }
+    box.innerHTML = result.rules.map((rule) => `
+      <div class="search-hit">
+        <strong>${esc(rule.title)}</strong>
+        <span>相关度 ${rule.score}</span>
+      </div>`).join('');
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+/* ---------- 设置 ---------- */
+
+async function loadSettings() {
+  try {
+    const data = await api('/api/settings');
+    const providerBlocks = Object.entries(data.providers).map(([name, provider]) => `
+      <section class="settings-block">
+        <h2>${esc(name)}</h2>
+        <div class="base">${esc(provider.baseUrl)}</div>
+        <div class="settings-row">
+          <span>状态</span>
+          <span class="state-line ${provider.configured ? 'ok' : 'warn'}">
+            ${provider.requiresKey
+              ? (provider.configured ? `已配置（${esc(provider.source)}）` : '未配置 Key')
+              : '本地渠道，无需 Key'}
+          </span>
+        </div>
+        ${provider.requiresKey ? `
+          <div class="row">
+            <input class="text" type="password" data-key-input="${esc(name)}" placeholder="粘贴 API Key" autocomplete="off" />
+            <button class="button small" data-key-save="${esc(name)}" type="button">保存</button>
+          </div>` : ''}
+      </section>`).join('');
+
+    const modelRows = data.models.map((model) => `
+      <div class="settings-row model">
+        <span>${esc(model.label)}</span>
+        <span class="value state-line ${model.available ? 'ok' : 'warn'}">
+          ${esc(model.alias)}${model.available ? '' : ' · 缺少 Key'}${model.recommended ? ' · 推荐' : ''}
+        </span>
+      </div>`).join('');
+
+    $('#settingsGrid').innerHTML = `${providerBlocks}
+      <section class="settings-block wide">
+        <h2>模型</h2>
+        <div class="base">默认 ${esc(data.defaultModel)}，不可用时回退 ${esc(data.fallbackModel || '无')}</div>
+        ${modelRows}
+      </section>`;
+
+    $('#settingsGrid').querySelectorAll('[data-key-save]').forEach((button) => {
+      button.addEventListener('click', async () => {
+        const name = button.dataset.keySave;
+        const input = $('#settingsGrid').querySelector(`[data-key-input="${name}"]`);
+        try {
+          await api('/api/settings/provider', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ provider: name, apiKey: input.value.trim() })
+          });
+          input.value = '';
+          showNotice('#settingsNotice', '', '已保存，立即生效');
+          await loadSettings();
+          await loadHealth();
+        } catch (error) {
+          showNotice('#settingsNotice', 'err', error.message);
+        }
+      });
+    });
+  } catch (error) {
+    showNotice('#settingsNotice', 'err', error.message);
+  }
+}
+
+init();

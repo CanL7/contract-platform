@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>合同抽取 · 卷宗工作台</title>
+<link rel="stylesheet" href="/styles.css?v=20261109" />
+</head>
+<body>
+<header class="masthead">
+  <div class="wordmark">
+    合同抽取
+    <span>卷宗工作台</span>
+  </div>
+
+  <nav class="topnav" aria-label="主导航">
+    <button class="nav-item active" data-view="documents" type="button">卷宗</button>
+    <button class="nav-item" data-view="rules" type="button">规则</button>
+    <button class="nav-item" data-view="settings" type="button">设置</button>
+  </nav>
+
+  <div class="masthead-tools">
+    <label class="button primary" for="fileInput">上传合同</label>
+    <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" hidden />
+  </div>
+</header>
+
+<div id="toast" class="toast" hidden></div>
+
+<main class="stage">
+  <section id="documentsView" class="view">
+    <aside class="register">
+      <div class="register-head">
+        <h1>卷宗</h1>
+        <span id="docCount">0 份</span>
+      </div>
+      <div id="docList" class="register-list"></div>
+      <div class="register-foot">
+        <label class="model-line">
+          <span>模型</span>
+          <select id="extractModel"></select>
+        </label>
+        <div class="rule-line">已启用规则 <strong id="ruleCount">—</strong> 条</div>
+      </div>
+    </aside>
+
+    <section id="detailPane" class="proof-pane"></section>
+  </section>
+
+  <section id="rulesView" class="view" hidden>
+    <header class="view-head">
+      <div>
+        <h1>规则</h1>
+        <p>抽取时按条款内容检索并注入，命中的规则会写进抽取结果。</p>
+      </div>
+      <button class="button" id="newRuleBtn" type="button">新建规则</button>
+    </header>
+
+    <div id="ruleNotice" class="notice" hidden></div>
+
+    <div class="rules-layout">
+      <div class="rules-main">
+        <div class="rules-toolbar">
+          <select id="ruleStatusFilter">
+            <option value="">全部状态</option>
+            <option value="active">已启用</option>
+            <option value="draft">草稿</option>
+            <option value="disabled">已停用</option>
+          </select>
+          <span id="ruleSummary" class="muted"></span>
+        </div>
+        <div class="rules-head">
+          <span>规则</span><span>状态</span><span>优先级</span><span></span>
+        </div>
+        <div id="ruleList" class="rules-table"></div>      </div>
+
+      <aside class="rules-aside">
+        <section class="aside-block">
+          <h2>批量导入</h2>
+          <p>每条规则一行，或用空行分隔。导入后是草稿，确认后再启用。</p>
+          <textarea id="importText" rows="5" placeholder="违约金比例必须照抄原文，不得换算。&#10;&#10;付款节点必须逐条列出比例与触发条件。"></textarea>
+          <input id="importSource" class="text" placeholder="来源：URL、文件名或法规名称" />
+          <button class="button small" id="importBtn" type="button">拆条导入</button>
+        </section>
+        <section class="aside-block">
+          <h2>命中测试</h2>
+          <p>粘贴一段条款，看抽取时会命中哪些规则。</p>
+          <textarea id="searchText" rows="3" placeholder="乙方逾期交付的，每逾期一日按合同总价的 0.5‰ 支付违约金。"></textarea>
+          <button class="button small" id="searchBtn" type="button">测试命中</button>
+          <div id="searchResult" class="search-result"></div>
+        </section>
+      </aside>
+    </div>
+  </section>
+
+  <section id="settingsView" class="view" hidden>
+    <header class="view-head">
+      <div>
+        <h1>设置</h1>
+        <p>密钥只保存在本机，不写进代码，也不随项目分发。</p>
+      </div>
+    </header>
+    <div id="settingsNotice" class="notice" hidden></div>
+    <div id="settingsGrid" class="settings-grid"></div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="modalTitle">规则</h2>
+      <button class="icon-btn" id="modalClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="form-row">标题<input id="ruleTitle" class="text" /></label>
+      <label class="form-row">内容<textarea id="ruleContent" rows="4"></textarea></label>
+      <div class="form-grid">
+        <label class="form-row">适用范围
+          <select id="ruleScope">
+            <option value="general">通用</option>
+            <option value="procurement">采购</option>
+            <option value="service">服务</option>
+            <option value="lease">租赁</option>
+          </select>
+        </label>
+        <label class="form-row">状态
+          <select id="ruleStatus">
+            <option value="draft">草稿</option>
+            <option value="active">启用</option>
+            <option value="disabled">停用</option>
+          </select>
+        </label>
+        <label class="form-row">优先级<input id="rulePriority" class="text" type="number" value="50" /></label>
+      </div>
+      <div class="form-row">适用字段
+        <div id="ruleFields" class="check-grid"></div>
+      </div>
+      <label class="form-row">来源<input id="ruleSource" class="text" placeholder="URL / 文件名 / 法规名称" /></label>
+    </div>
+    <div class="modal-foot">
+      <button class="button ghost" id="modalCancel" type="button">取消</button>
+      <button class="button primary" id="modalSave" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=20261109"></script>
+</body>
+</html>

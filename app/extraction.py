@@ -1,0 +1,179 @@
+"""逐块抽取、证据回查、合并与交叉校验。"""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from typing import Any
+
+from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_openai import ChatOpenAI
+
+from .chunking import Chunk
+from .errors import PlatformError
+from .fields import (FIELD_HINTS, FIELD_KEYWORDS, FIELD_LABELS, MULTI_VALUE_KEYS,
+                     ChunkExtraction, FieldHit)
+
+MAX_QUOTE_CHARS = 400
+
+
+def system_prompt(rules: list[dict[str, Any]]) -> str:
+    lines = [
+        "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守：",
+        "1. 只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
+        "2. quote 必须逐字复制片段中的原文，不得改写、概括或用省略号拼接不相邻内容。",
+        "3. 片段中没有提到的字段一律不要输出，不要输出“未提及”“不详”之类的占位值。",
+        "4. 同一字段出现多个取值时，选最明确、最完整的一个；付款方式按分期逐条输出。",
+        "5. 主体名称必须照抄工商全称，不要简写。",
+        "",
+        "字段定义：",
+    ]
+    for key, label in FIELD_LABELS.items():
+        lines.append(f"- {key}（{label}）：{FIELD_HINTS[key]}")
+    if rules:
+        lines.extend(["", "本次适用的抽取规则："])
+        for rule in rules:
+            lines.append(f"- {rule['content']}")
+    return "\n".join(lines)
+
+
+def user_prompt(chunk: Chunk) -> str:
+    return f"以下内容来自合同{chunk.page_label}：\n<text>\n{chunk.text}\n</text>"
+
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+
+
+def verify_quote(quote: str, source: str) -> tuple[bool, str]:
+    quote = (quote or "").strip().strip("“”\"'")
+    if len(quote) < 4:
+        return False, "引用过短"
+    if len(quote) > MAX_QUOTE_CHARS:
+        return False, "引用过长，无法核对"
+    haystack = normalize(source)
+    pieces = [piece for piece in re.split(r"…{1,3}|\.{3,}", quote) if normalize(piece)]
+    if not pieces or any(normalize(piece) not in haystack for piece in pieces):
+        return False, "引用在原文中找不到"
+    return True, ""
+
+
+def parse_json_block(text: str) -> Any:
+    cleaned = re.sub(r"```(?:json)?|```", "", text or "").strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end <= start:
+        raise ValueError("no json object")
+    return json.loads(cleaned[start:end + 1])
+
+
+class Extractor:
+    def __init__(self, llm: ChatOpenAI):
+        self.llm = llm
+        self._structured = llm.with_structured_output(ChunkExtraction, method="function_calling")
+
+    def extract_chunk(self, chunk: Chunk, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        system = system_prompt(rules)
+        messages = [SystemMessage(system), HumanMessage(user_prompt(chunk))]
+        try:
+            hits = list(self._structured.invoke(messages).fields)
+        except Exception:
+            hits = self._fallback(system, chunk)
+
+        results: list[dict[str, Any]] = []
+        for hit in hits:
+            key = str(getattr(hit, "key", ""))
+            if key not in FIELD_LABELS:
+                continue
+            value = str(getattr(hit, "value", "") or "").strip()
+            quote = str(getattr(hit, "quote", "") or "").strip()
+            if not value or not quote:
+                continue
+            verified, reason = verify_quote(quote, chunk.text)
+            page = getattr(hit, "page", None)
+            if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
+                page = chunk.page_start
+            results.append({"key": key, "value": value, "quote": quote, "page": page,
+                            "chunk": chunk.index, "verified": verified, "reason": reason})
+        return results
+
+    def _fallback(self, system: str, chunk: Chunk) -> list[FieldHit]:
+        prompt = (f"{user_prompt(chunk)}\n\n只输出 JSON："
+                  '{"fields":[{"key":"字段名","value":"字段值","quote":"原文引用","page":页码}]}，'
+                  '没有内容时输出 {"fields":[]}。不要输出解释。')
+        try:
+            message = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
+            content = message.content if isinstance(message.content, str) else str(message.content)
+            return ChunkExtraction.model_validate(parse_json_block(content)).fields
+        except Exception as exc:
+            raise PlatformError(502, "extraction_failed",
+                                f"结构化抽取失败：{type(exc).__name__} {str(exc)[:120]}") from exc
+
+
+def _score(hit: dict[str, Any]) -> float:
+    text = f"{hit['value']} {hit['quote']}"
+    keywords = sum(1 for word in FIELD_KEYWORDS.get(hit["key"], ()) if word in text)
+    return keywords * 2 + min(len(hit["value"]), 200) / 60 + min(len(hit["quote"]), 200) / 80
+
+
+def merge(hits: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    verified = [hit for hit in hits if hit["verified"]]
+    rejected = [hit for hit in hits if not hit["verified"]]
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for hit in verified:
+        grouped.setdefault(hit["key"], []).append(hit)
+
+    fields: dict[str, Any] = {}
+    for key, items in grouped.items():
+        items.sort(key=_score, reverse=True)
+        best = items[0]
+        if key in MULTI_VALUE_KEYS:
+            values: list[str] = []
+            for item in items:
+                if item["value"] not in values:
+                    values.append(item["value"])
+            value = "；".join(values)
+        else:
+            value = best["value"]
+        fields[key] = {
+            "label": FIELD_LABELS[key],
+            "value": value,
+            "quote": best["quote"],
+            "page": best["page"],
+            "verified": True,
+            "candidates": len(items),
+        }
+    missing = [key for key in FIELD_LABELS if key not in fields]
+    return fields, rejected, missing
+
+
+def money_values(text: str) -> list[float]:
+    values = []
+    for match in re.finditer(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*(万元|万|元)", text or ""):
+        amount = float(match.group(1).replace(",", ""))
+        values.append(amount * 10000 if match.group(2).startswith("万") else amount)
+    return values
+
+
+def validate(fields: dict[str, Any]) -> list[str]:
+    warnings: list[str] = []
+    amounts = money_values(fields.get("amount", {}).get("value", ""))
+    payments = money_values(fields.get("payment", {}).get("value", ""))
+    if len(amounts) >= 2 and len(set(amounts)) > 1:
+        warnings.append("合同金额中出现多个数值，请核对大小写金额是否一致")
+    if amounts and len(payments) >= 2:
+        total, paid = amounts[0], sum(payments)
+        if total > 0 and abs(paid - total) / total > 0.01:
+            warnings.append(f"付款节点合计约 {paid:,.0f} 元，与合同金额约 {total:,.0f} 元不一致，请人工核对")
+
+    signed = fields.get("signed_date", {}).get("value", "")
+    if signed and not re.search(r"\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", signed):
+        warnings.append("签署日期格式不常见，无法自动校验")
+
+    term = fields.get("term", {}).get("value", "")
+    dates = re.findall(r"(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})", term)
+    if len(dates) >= 2:
+        first, second = (tuple(int(part) for part in item) for item in dates[:2])
+        if first > second:
+            warnings.append("履行期限的起始日期晚于结束日期，请核对")
+    return warnings

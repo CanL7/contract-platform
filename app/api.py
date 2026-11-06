@@ -1,0 +1,285 @@
+"""HTTP 接口与页面入口。"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from openpyxl import Workbook
+
+from . import rules as rule_engine
+from . import store
+from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
+                     provider_key, save_settings, settings)
+from .errors import PlatformError
+from .fields import FIELD_HINTS, FIELD_LABELS
+from .parsers import parse_document
+from .pipeline import extract_document
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    store.init_db()
+    rule_engine.seed_defaults()
+    yield
+
+
+app = FastAPI(title="合同抽取平台", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.exception_handler(PlatformError)
+async def platform_error_handler(_request: Request, exc: PlatformError):
+    return JSONResponse(
+        status_code=exc.status,
+        content={"error": {"code": exc.code, "message": exc.message}},
+    )
+
+
+async def read_json(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise PlatformError(400, "invalid_json", "请求体必须是 UTF-8 编码的 JSON")
+    if not isinstance(body, dict):
+        raise PlatformError(400, "invalid_json", "请求体必须是 JSON 对象")
+    return body
+
+
+@app.get("/api/health")
+async def health():
+    return {
+        "ok": True,
+        "name": CONFIG["name"],
+        "models": model_list(),
+        "defaultModel": CONFIG["defaultModel"],
+        "fallbackModel": CONFIG.get("fallbackModel"),
+        "fields": [{"key": key, "label": label, "hint": FIELD_HINTS[key]} for key, label in FIELD_LABELS.items()],
+    }
+
+
+@app.get("/api/models")
+async def models():
+    return {"models": model_list(), "defaultModel": CONFIG["defaultModel"]}
+
+
+@app.get("/api/settings")
+async def get_settings():
+    providers = {}
+    for name, provider in CONFIG["providers"].items():
+        key, source = provider_key(provider)
+        providers[name] = {
+            "configured": bool(key) or not provider.get("requiresKey"),
+            "source": source,
+            "requiresKey": bool(provider.get("requiresKey")),
+            "baseUrl": provider["baseUrl"],
+        }
+    return {
+        "providers": providers,
+        "models": model_list(),
+        "defaultModel": CONFIG["defaultModel"],
+        "fallbackModel": CONFIG.get("fallbackModel"),
+        "hasSavedSettings": bool(settings()),
+    }
+
+
+@app.post("/api/settings/provider")
+async def set_provider_key(request: Request):
+    body = await read_json(request)
+    name = str(body.get("provider") or "")
+    provider = CONFIG["providers"].get(name)
+    if not provider:
+        raise PlatformError(404, "provider_not_found", f"未知渠道：{name}")
+    key = str(body.get("apiKey") or "").strip()
+    save_settings({"providers": {name: {"apiKey": key}}})
+    return {"ok": True, "provider": name, "configured": bool(key)}
+
+
+@app.get("/api/documents")
+async def list_documents():
+    return {"documents": store.list_documents()}
+
+
+@app.post("/api/documents")
+async def upload_document(file: UploadFile = File(...)):
+    data = await file.read()
+    parsed = parse_document(file.filename or "contract", data)
+    suffix = Path(file.filename or "").suffix.lower() or ".txt"
+    target = UPLOAD_DIR / f"{uuid.uuid4().hex}{suffix}"
+    target.write_bytes(data)
+    document = store.create_document(
+        file.filename or target.name, parsed.kind, len(parsed.pages), parsed.chars, str(target)
+    )
+    return {"ok": True, "document": document, "warnings": parsed.warnings}
+
+
+@app.get("/api/documents/{document_id}")
+async def document_detail(document_id: str):
+    document = store.get_document(document_id)
+    if not document:
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    document.pop("storedPath", None)
+    runs = store.list_extractions(document_id)
+    return {"document": document, "extractions": [{key: value for key, value in run.items()} for run in runs]}
+
+
+@app.delete("/api/documents/{document_id}")
+async def delete_document(document_id: str):
+    document = store.get_document(document_id)
+    if not document:
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    Path(document["storedPath"]).unlink(missing_ok=True)
+    store.delete_document(document_id)
+    return {"ok": True}
+
+
+@app.post("/api/documents/{document_id}/extract")
+async def run_extraction(request: Request, document_id: str):
+    body = await read_json(request)
+    extraction = await asyncio.to_thread(
+        extract_document, document_id, body.get("model"), str(body.get("scope") or "general")
+    )
+    return {"ok": True, "extraction": extraction}
+
+
+@app.get("/api/extractions/{extraction_id}")
+async def extraction_detail(extraction_id: str):
+    extraction = store.get_extraction(extraction_id)
+    if not extraction:
+        raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
+    return {"extraction": extraction, "reviews": store.list_reviews(extraction_id)}
+
+
+@app.post("/api/extractions/{extraction_id}/review")
+async def review_extraction(request: Request, extraction_id: str):
+    extraction = store.get_extraction(extraction_id)
+    if not extraction:
+        raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
+    body = await read_json(request)
+    raw = body.get("corrections") if isinstance(body.get("corrections"), dict) else {}
+    corrections: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key not in FIELD_LABELS:
+            continue
+        text = "" if value is None else str(value).strip()
+        if not text:
+            extraction["fields"].pop(key, None)
+            continue
+        previous = extraction["fields"].get(key) or {}
+        extraction["fields"][key] = {
+            "label": FIELD_LABELS[key],
+            "value": text,
+            "quote": previous.get("quote") or "",
+            "page": previous.get("page"),
+            "verified": True,
+            "reviewed": True,
+        }
+        corrections[key] = text
+    extraction["missing"] = [key for key in FIELD_LABELS if key not in extraction["fields"]]
+    store.save_extraction(extraction)
+    review = store.add_review(extraction_id, corrections, str(body.get("note") or ""))
+    return {"ok": True, "extraction": extraction, "review": review}
+
+
+def _export_rows(document: dict[str, Any], extraction: dict[str, Any]) -> list[list[Any]]:
+    rows: list[list[Any]] = [["字段", "取值", "页码", "原文引用", "人工复核"]]
+    for key, label in FIELD_LABELS.items():
+        item = extraction["fields"].get(key)
+        if not item:
+            rows.append([label, "", "", "", ""])
+            continue
+        rows.append([label, item.get("value", ""), item.get("page") or "",
+                     item.get("quote", ""), "是" if item.get("reviewed") else ""])
+    return rows
+
+
+@app.get("/api/extractions/{extraction_id}/export")
+async def export_extraction(extraction_id: str, format: str = "xlsx"):
+    extraction = store.get_extraction(extraction_id)
+    if not extraction:
+        raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
+    document = store.get_document(extraction["documentId"]) or {"filename": "contract"}
+
+    if format == "json":
+        payload = json.dumps({"document": document, "extraction": extraction}, ensure_ascii=False, indent=2)
+        headers = {"Content-Disposition": f'attachment; filename="{extraction_id}.json"'}
+        return Response(payload, media_type="application/json; charset=utf-8", headers=headers)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "抽取结果"
+    for row in _export_rows(document, extraction):
+        sheet.append(row)
+    widths = [18, 52, 8, 72, 10]
+    for index, width in enumerate(widths, start=1):
+        sheet.column_dimensions[chr(64 + index)].width = width
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    return Response(
+        buffer.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{extraction_id}.xlsx"'},
+    )
+
+
+@app.get("/api/rules")
+async def list_rules(scope: str | None = None, status: str | None = None):
+    return {"rules": store.list_rules(scope=scope, status=status)}
+
+
+@app.post("/api/rules")
+async def create_rule(request: Request):
+    body = await read_json(request)
+    return {"ok": True, "rule": rule_engine.create(body)}
+
+
+@app.put("/api/rules/{rule_id}")
+async def update_rule(request: Request, rule_id: str):
+    body = await read_json(request)
+    return {"ok": True, "rule": rule_engine.update(rule_id, body)}
+
+
+@app.delete("/api/rules/{rule_id}")
+async def delete_rule(rule_id: str):
+    rule_engine.delete(rule_id)
+    return {"ok": True}
+
+
+@app.post("/api/rules/import")
+async def import_rules(request: Request):
+    body = await read_json(request)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise PlatformError(400, "invalid_text", "text 不能为空")
+    created = rule_engine.import_text(
+        text, str(body.get("scope") or "general"), body.get("fields") or [],
+        body.get("source") or {"type": "manual"},
+    )
+    return {"ok": True, "count": len(created), "rules": created}
+
+
+@app.post("/api/rules/search")
+async def search_rules(request: Request):
+    body = await read_json(request)
+    return {"rules": rule_engine.search(
+        str(body.get("text") or ""), body.get("scope"), body.get("fields") or [],
+        int(body.get("limit") or 8),
+    )}
+
+
+app.mount("/", StaticFiles(directory=str(BASE / "web"), html=True), name="web")

@@ -1,0 +1,41 @@
+{
+  "name": "合同抽取平台",
+  "port": 8100,
+  "providers": {
+    "deepseek": {
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKeyEnv": "DEEPSEEK_API_KEY",
+      "requiresKey": true
+    },
+    "ollama": {
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "requiresKey": false
+    }
+  },
+  "models": {
+    "deepseek-flash": {
+      "provider": "deepseek",
+      "model": "deepseek-flash",
+      "label": "DeepSeek V4.1 Flash",
+      "recommended": true
+    },
+    "deepseek-v4-pro": {
+      "provider": "deepseek",
+      "model": "deepseek-v4-pro",
+      "label": "DeepSeek V4 Pro"
+    },
+    "local-qwen": {
+      "provider": "ollama",
+      "model": "qwen3:8b-8k",
+      "label": "本地 Qwen3-8B"
+    }
+  },
+  "defaultModel": "deepseek-flash",
+  "fallbackModel": "local-qwen",
+  "chunkChars": 1800,
+  "chunkOverlap": 150,
+  "maxChunks": 40,
+  "concurrency": 3,
+  "rulesPerChunk": 8,
+  "maxTokens": 1600
+}
