@@ -146,6 +146,10 @@ def main() -> int:
             print(f"[{index:02d}] 失败 404：GitHub 看不到仓库 {REPO}。")
             print("      先运行 --check 排查：仓库名、私有仓库权限、Issues 是否开启。")
             break
+        elif status == 403:
+            print(f"[{index:02d}] 失败 403：token 对 Issues 没有写权限。")
+            print("      细粒度 token 需要 Permissions → Issues → Read and write。")
+            break
         else:
             print(f"[{index:02d}] 失败 {status}：{detail}")
     print(f"\n完成：{created}/{len(issues)} 条创建成功")
