@@ -61,6 +61,9 @@ def create_issue(token: str, issue: dict[str, str]) -> tuple[int, str]:
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="只打印，不创建")
     args = parser.parse_args()
