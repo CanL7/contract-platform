@@ -1,6 +1,6 @@
 # 协作注意事项
 
-新人先看 [docs/ONBOARDING.md](docs/ONBOARDING.md)。
+新人先看 [docs/ONBOARDING.md](docs/ONBOARDING.md)。想搞懂「为什么会有冲突、别人的合并会不会影响我」，看 [docs/GIT-GUIDE.md](docs/GIT-GUIDE.md)。
 
 ## 开工前
 
