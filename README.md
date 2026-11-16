@@ -4,7 +4,7 @@
 
 不依赖之前的网关，模型由平台自己直连（DeepSeek 官方 / 本地 Ollama）。
 
-产品路线图与待办见 [docs/ROADMAP.md](docs/ROADMAP.md) 和 [docs/issues.md](docs/issues.md)。
+产品路线图与待办见 [docs/ROADMAP.md](docs/ROADMAP.md) 和 [docs/issues.md](docs/issues.md)；第一次参与先看 [docs/ONBOARDING.md](docs/ONBOARDING.md)。
 
 ## 技术栈
 
