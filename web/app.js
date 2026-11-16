@@ -7,6 +7,8 @@ const state = {
   fields: [],
   models: [],
   documents: [],
+  jobs: [],
+  queueConcurrency: 1,
   rules: [],
   selectedId: null,
   currentDoc: null,
@@ -69,7 +71,9 @@ function toast(text, kind = '') {
 async function init() {
   bindGlobal();
   await Promise.all([loadHealth(), loadRules()]);
-  await loadDocuments(true);
+  await Promise.all([loadDocuments(true), loadJobs()]);
+  const pollMs = Math.max(500, Number(state.health?.queuePollSeconds || 1) * 1000);
+  setInterval(loadJobs, pollMs);
   const initial = location.hash.slice(1);
   if (['documents', 'rules', 'settings'].includes(initial) && initial !== 'documents') {
     showView(initial);
@@ -82,6 +86,7 @@ async function loadHealth() {
     state.health = health;
     state.fields = health.fields || [];
     state.models = health.models || [];
+    state.queueConcurrency = Number(health.queueConcurrency || 1);
     fillModels(health.defaultModel);
   } catch (error) {
     toast(`无法连接服务：${error.message}`, 'err');
@@ -104,9 +109,9 @@ function bindGlobal() {
     button.addEventListener('click', () => showView(button.dataset.view));
   });
   $('#fileInput').addEventListener('change', (event) => {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files || []);
     event.target.value = '';
-    if (file) uploadAndExtract(file);
+    if (files.length) uploadBatch(files);
   });
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
@@ -125,7 +130,7 @@ function showView(view) {
   $$('.view').forEach((section) => { section.hidden = section.id !== `${view}View`; });
   $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
   if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
-  if (view === 'documents') loadDocuments(false);
+  if (view === 'documents') { loadDocuments(false); loadJobs(); }
   if (view === 'rules') loadRules();
   if (view === 'settings') loadSettings();
 }
@@ -213,26 +218,100 @@ async function removeDocument(documentId) {
   }
 }
 
-async function uploadAndExtract(file) {
+async function uploadBatch(files) {
   const model = $('#extractModel').value;
-  toast(`正在上传「${file.name}」…`);
-  try {
+  toast(`正在上传 ${files.length} 份合同…`);
+  const results = await Promise.allSettled(files.map(async (file) => {
     const form = new FormData();
     form.append('file', file);
-    const uploaded = await api('/api/documents', { method: 'POST', body: form });
-    toast('解析完成，正在抽取字段…');
-    const result = await api(`/api/documents/${uploaded.document.id}/extract`, {
+    return api('/api/documents', { method: 'POST', body: form });
+  }));
+  const documentIds = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      documentIds.push(result.value.document.id);
+    } else {
+      toast(`「${files[index].name}」上传失败：${result.reason.message}`, 'err');
+    }
+  });
+  if (!documentIds.length) return;
+  try {
+    await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model })
+      body: JSON.stringify({ documentIds, model })
     });
-    showView('documents');
-    selectRow(uploaded.document.id);
-    renderDetail(uploaded.document, result.extraction);
+    toast(`已加入队列 ${documentIds.length} 项`);
     await loadDocuments(false);
-    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+    await loadJobs();
   } catch (error) {
     toast(error.message, 'err');
+  }
+}
+
+let jobsLoading = false;
+async function loadJobs() {
+  if (jobsLoading) return;
+  jobsLoading = true;
+  try {
+    const data = await api('/api/jobs');
+    state.jobs = data.jobs || [];
+    state.queueConcurrency = Number(data.concurrency || state.queueConcurrency || 1);
+    renderQueue();
+  } catch (_error) {
+    // 轮询失败不打扰用户，下次再试
+  } finally {
+    jobsLoading = false;
+  }
+}
+
+function renderQueue() {
+  const list = $('#jobList');
+  if (!list) return;
+  const jobs = state.jobs;
+  const done = jobs.filter((job) => ['succeeded', 'failed', 'cancelled'].includes(job.status)).length;
+  const running = jobs.filter((job) => job.status === 'running').length;
+  $('#queueSummary').textContent = jobs.length
+    ? `${done}/${jobs.length} 完成 · ${running}/${state.queueConcurrency} 处理中`
+    : '空闲';
+  $('#queueBar').style.width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
+
+  if (!jobs.length) {
+    list.innerHTML = '<div class="job-empty">暂无任务。批量上传后会出现在这里。</div>';
+    return;
+  }
+  const statusLabel = {
+    queued: '排队', running: '处理中', succeeded: '成功', failed: '失败', cancelled: '已取消'
+  };
+  list.innerHTML = jobs.map((job) => {
+    const actions = [
+      job.status === 'failed' ? `<button class="job-btn" data-job-act="retry" data-id="${esc(job.id)}">重试</button>` : '',
+      job.status === 'queued' ? `<button class="job-btn" data-job-act="cancel" data-id="${esc(job.id)}">取消</button>` : ''
+    ].join('');
+    return `<div class="job-row">
+      <div class="job-main">
+        <span class="job-name">${esc(job.documentName)}</span>
+        <span class="job-status ${esc(job.status)}">${statusLabel[job.status] || esc(job.status)}</span>
+      </div>
+      ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ''}
+      ${actions}
+    </div>`;
+  }).join('');
+
+  list.querySelectorAll('[data-job-act]').forEach((button) => {
+    button.addEventListener('click', () => jobAction(button.dataset.jobAct, button.dataset.id));
+  });
+}
+
+async function jobAction(action, jobId) {
+  try {
+    if (action === 'retry') await api(`/api/jobs/${jobId}/retry`, { method: 'POST' });
+    if (action === 'cancel') await api(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+    toast(action === 'retry' ? '已重新排队' : '已取消');
+    await loadJobs();
+  } catch (error) {
+    toast(error.message, 'err');
+    await loadJobs();
   }
 }
 
@@ -375,16 +454,14 @@ function renderDetail(doc, extraction) {
 
 async function rerunExtraction(documentId) {
   const model = $('#extractModel').value;
-  toast('正在重新抽取…');
   try {
-    const result = await api(`/api/documents/${documentId}/extract`, {
+    await api(`/api/documents/${documentId}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model })
     });
-    renderDetail(state.currentDoc, result.extraction);
-    await loadDocuments(false);
-    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+    toast('已重新排队抽取');
+    await loadJobs();
   } catch (error) {
     toast(error.message, 'err');
   }

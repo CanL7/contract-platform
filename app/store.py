@@ -62,8 +62,23 @@ CREATE TABLE IF NOT EXISTS reviews (
     FOREIGN KEY (extraction_id) REFERENCES extractions(id)
 );
 
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    model TEXT,
+    scope TEXT DEFAULT 'general',
+    status TEXT NOT NULL DEFAULT 'queued',
+    error TEXT,
+    extraction_id TEXT,
+    created_at TEXT NOT NULL,
+    started_at TEXT,
+    finished_at TEXT,
+    FOREIGN KEY (document_id) REFERENCES documents(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_extractions_document ON extractions(document_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_extraction ON reviews(extraction_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 """
 
 
@@ -79,6 +94,8 @@ def new_id(prefix: str) -> str:
 def db() -> Iterator[sqlite3.Connection]:
     connection = sqlite3.connect(DB_PATH, timeout=15)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA foreign_keys=ON")
     try:
         yield connection
         connection.commit()
@@ -168,6 +185,7 @@ def delete_document(document_id: str) -> None:
         connection.execute("DELETE FROM reviews WHERE extraction_id IN"
                            " (SELECT id FROM extractions WHERE document_id = ?)", (document_id,))
         connection.execute("DELETE FROM extractions WHERE document_id = ?", (document_id,))
+        connection.execute("DELETE FROM jobs WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM documents WHERE id = ?", (document_id,))
 
 
@@ -345,3 +363,161 @@ def delete_rule(rule_id: str) -> bool:
     with db() as connection:
         cursor = connection.execute("DELETE FROM rules WHERE id = ?", (rule_id,))
     return cursor.rowcount > 0
+
+
+def _job(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "documentId": row["document_id"],
+        "model": row["model"],
+        "scope": row["scope"],
+        "status": row["status"],
+        "error": row["error"],
+        "extractionId": row["extraction_id"],
+        "createdAt": row["created_at"],
+        "startedAt": row["started_at"],
+        "finishedAt": row["finished_at"],
+    }
+
+
+def _job_with_name(row: sqlite3.Row) -> dict[str, Any]:
+    item = _job(row)
+    item["documentName"] = row["document_name"] or row["document_id"]
+    return item
+
+
+def create_jobs(document_ids: list[str], model: str | None, scope: str,
+                limit: int = 100) -> list[dict[str, Any]]:
+    created: list[dict[str, Any]] = []
+    stamp = now()
+    with db() as connection:
+        for document_id in document_ids[:limit]:
+            job_id = new_id("job")
+            connection.execute(
+                "INSERT INTO jobs (id, document_id, model, scope, status, created_at)"
+                " VALUES (?, ?, ?, ?, 'queued', ?)",
+                (job_id, document_id, model, scope or "general", stamp),
+            )
+            created.append({
+                "id": job_id,
+                "documentId": document_id,
+                "model": model,
+                "scope": scope or "general",
+                "status": "queued",
+                "error": None,
+                "extractionId": None,
+                "createdAt": stamp,
+                "startedAt": None,
+                "finishedAt": None,
+                "documentName": document_id,
+            })
+    return created
+
+
+def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT j.*, d.filename AS document_name FROM jobs j"
+            " LEFT JOIN documents d ON d.id = j.document_id"
+            " ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [_job_with_name(row) for row in rows]
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute(
+            "SELECT j.*, d.filename AS document_name FROM jobs j"
+            " LEFT JOIN documents d ON d.id = j.document_id WHERE j.id = ?",
+            (job_id,),
+        ).fetchone()
+    return _job_with_name(row) if row else None
+
+
+def claim_job() -> dict[str, Any] | None:
+    stamp = now()
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT * FROM jobs WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1"
+        ).fetchone()
+        if not row:
+            connection.commit()
+            return None
+        cursor = connection.execute(
+            "UPDATE jobs SET status = 'running', started_at = ?, finished_at = NULL, error = NULL"
+            " WHERE id = ? AND status = 'queued'",
+            (stamp, row["id"]),
+        )
+        connection.commit()
+        if cursor.rowcount != 1:
+            return None
+    item = _job(row)
+    item["status"] = "running"
+    item["startedAt"] = stamp
+    return item
+
+
+def finish_job(job_id: str, status: str, extraction_id: str | None = None,
+               error: str | None = None) -> dict[str, Any] | None:
+    stamp = now()
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row or row["status"] != "running":
+            connection.rollback()
+            return None
+        connection.execute(
+            "UPDATE jobs SET status = ?, error = ?, extraction_id = ?, finished_at = ? WHERE id = ?",
+            (status, error[:1000] if error else None, extraction_id, stamp, job_id),
+        )
+        connection.commit()
+    return get_job(job_id)
+
+
+def retry_job(job_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row or row["status"] != "failed":
+            connection.rollback()
+            return None
+        connection.execute(
+            "UPDATE jobs SET status = 'queued', error = NULL, started_at = NULL, finished_at = NULL"
+            " WHERE id = ?",
+            (job_id,),
+        )
+        connection.commit()
+    return get_job(job_id)
+
+
+def cancel_job(job_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if not row or row["status"] != "queued":
+            connection.rollback()
+            return None
+        connection.execute(
+            "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ?",
+            (now(), job_id),
+        )
+        connection.commit()
+    return get_job(job_id)
+
+
+def recover_jobs() -> int:
+    recovered = 0
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        rows = connection.execute("SELECT id FROM jobs WHERE status = 'running'").fetchall()
+        for row in rows:
+            connection.execute(
+                "UPDATE jobs SET status = 'queued', error = ?, started_at = NULL, finished_at = NULL"
+                " WHERE id = ?",
+                ("服务重启，已重新排队", row["id"]),
+            )
+            recovered += 1
+        connection.commit()
+    return recovered

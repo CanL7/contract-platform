@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261109" />
+<link rel="stylesheet" href="/styles.css?v=20261116" />
 </head>
 <body>
 <header class="masthead">
@@ -20,8 +20,8 @@
   </nav>
 
   <div class="masthead-tools">
-    <label class="button primary" for="fileInput">上传合同</label>
-    <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" hidden />
+    <label class="button primary" for="fileInput">批量上传合同</label>
+    <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" multiple hidden />
   </div>
 </header>
 
@@ -35,6 +35,14 @@
         <span id="docCount">0 份</span>
       </div>
       <div id="docList" class="register-list"></div>
+      <div id="queuePanel" class="queue-panel">
+        <div class="queue-head">
+          <span>处理队列</span>
+          <span id="queueSummary">空闲</span>
+        </div>
+        <div class="queue-progress"><div id="queueBar" class="queue-bar"></div></div>
+        <div id="jobList" class="job-list"></div>
+      </div>
       <div class="register-foot">
         <label class="model-line">
           <span>模型</span>
@@ -144,6 +152,6 @@
   </div>
 </div>
 
-<script src="/app.js?v=20261109"></script>
+<script src="/app.js?v=20261116"></script>
 </body>
 </html>
