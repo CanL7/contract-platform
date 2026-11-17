@@ -11,6 +11,8 @@ from typing import Any, Iterator
 
 from .config import DB_PATH
 
+MAX_JOBS_PER_BATCH = 100
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
@@ -386,12 +388,26 @@ def _job_with_name(row: sqlite3.Row) -> dict[str, Any]:
     return item
 
 
+def document_names(document_ids: list[str]) -> dict[str, str]:
+    if not document_ids:
+        return {}
+    placeholders = ",".join("?" for _ in document_ids)
+    with db() as connection:
+        rows = connection.execute(
+            f"SELECT id, filename FROM documents WHERE id IN ({placeholders})",
+            tuple(document_ids),
+        ).fetchall()
+    return {row["id"]: row["filename"] for row in rows}
+
+
 def create_jobs(document_ids: list[str], model: str | None, scope: str,
-                limit: int = 100) -> list[dict[str, Any]]:
+                limit: int = MAX_JOBS_PER_BATCH) -> list[dict[str, Any]]:
+    if len(document_ids) > limit:
+        raise ValueError(f"一次最多入队 {limit} 份文档")
     created: list[dict[str, Any]] = []
     stamp = now()
     with db() as connection:
-        for document_id in document_ids[:limit]:
+        for document_id in document_ids:
             job_id = new_id("job")
             connection.execute(
                 "INSERT INTO jobs (id, document_id, model, scope, status, created_at)"
@@ -411,6 +427,9 @@ def create_jobs(document_ids: list[str], model: str | None, scope: str,
                 "finishedAt": None,
                 "documentName": document_id,
             })
+    names = document_names(document_ids)
+    for item in created:
+        item["documentName"] = names.get(item["documentId"], item["documentId"])
     return created
 
 
@@ -484,8 +503,8 @@ def retry_job(job_id: str) -> dict[str, Any] | None:
             connection.rollback()
             return None
         connection.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, started_at = NULL, finished_at = NULL"
-            " WHERE id = ?",
+            "UPDATE jobs SET status = 'queued', error = NULL, extraction_id = NULL,"
+            " started_at = NULL, finished_at = NULL WHERE id = ?",
             (job_id,),
         )
         connection.commit()
@@ -514,8 +533,8 @@ def recover_jobs() -> int:
         rows = connection.execute("SELECT id FROM jobs WHERE status = 'running'").fetchall()
         for row in rows:
             connection.execute(
-                "UPDATE jobs SET status = 'queued', error = ?, started_at = NULL, finished_at = NULL"
-                " WHERE id = ?",
+                "UPDATE jobs SET status = 'queued', error = ?, extraction_id = NULL,"
+                " started_at = NULL, finished_at = NULL WHERE id = ?",
                 ("服务重启，已重新排队", row["id"]),
             )
             recovered += 1

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from typing import Any
 
@@ -9,6 +10,7 @@ from . import store
 from .config import CONFIG
 from .pipeline import extract_document
 
+logger = logging.getLogger(__name__)
 _stop = threading.Event()
 _threads: list[threading.Thread] = []
 
@@ -21,8 +23,27 @@ def concurrency() -> int:
     return max(1, min(value, 10))
 
 
+def poll_interval() -> float:
+    try:
+        value = float(CONFIG.get("queuePollSeconds", 0.5))
+    except (TypeError, ValueError):
+        return 0.5
+    return max(0.2, min(value, 5.0))
+
+
+def _mark_failed(job_id: str, exc: BaseException) -> None:
+    try:
+        store.finish_job(job_id, "failed", error=f"{type(exc).__name__}: {exc}")
+    except Exception:  # noqa: BLE001 - 连标记失败都失败时只能记日志
+        logger.exception("标记任务失败时出错 job=%s", job_id)
+
+
 def _process_one() -> bool:
-    job = store.claim_job()
+    try:
+        job = store.claim_job()
+    except Exception:  # noqa: BLE001 - 领取失败时没有任务可标记
+        logger.exception("领取队列任务失败")
+        return False
     if not job:
         return False
     try:
@@ -30,9 +51,14 @@ def _process_one() -> bool:
             job["documentId"], job.get("model"), job.get("scope") or "general"
         )
     except Exception as exc:  # noqa: BLE001 - 单任务失败要落库，不能打断队列
-        store.finish_job(job["id"], "failed", error=f"{type(exc).__name__}: {exc}")
-    else:
+        logger.exception("抽取失败 job=%s", job["id"])
+        _mark_failed(job["id"], exc)
+        return True
+    try:
         store.finish_job(job["id"], "succeeded", extraction_id=extraction.get("id"))
+    except Exception as exc:  # noqa: BLE001 - 写库失败也要让任务可重试
+        logger.exception("写入成功状态失败 job=%s", job["id"])
+        _mark_failed(job["id"], RuntimeError(f"写入成功状态失败: {exc}"))
     return True
 
 
@@ -41,9 +67,10 @@ def _worker() -> None:
         try:
             worked = _process_one()
         except Exception:  # noqa: BLE001 - 工作线程不能因为意外异常退出
+            logger.exception("队列工作线程异常")
             worked = False
         if not worked:
-            _stop.wait(0.5)
+            _stop.wait(poll_interval())
 
 
 def recover() -> int:

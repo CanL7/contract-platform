@@ -73,7 +73,9 @@ async function init() {
   await Promise.all([loadHealth(), loadRules()]);
   await Promise.all([loadDocuments(true), loadJobs()]);
   const pollMs = Math.max(500, Number(state.health?.queuePollSeconds || 1) * 1000);
-  setInterval(loadJobs, pollMs);
+  setInterval(() => {
+    if (!document.hidden && state.view === 'documents') loadJobs();
+  }, pollMs);
   const initial = location.hash.slice(1);
   if (['documents', 'rules', 'settings'].includes(initial) && initial !== 'documents') {
     showView(initial);
@@ -220,12 +222,28 @@ async function removeDocument(documentId) {
 
 async function uploadBatch(files) {
   const model = $('#extractModel').value;
+  const concurrency = Math.min(3, files.length);
   toast(`正在上传 ${files.length} 份合同…`);
-  const results = await Promise.allSettled(files.map(async (file) => {
-    const form = new FormData();
-    form.append('file', file);
-    return api('/api/documents', { method: 'POST', body: form });
-  }));
+  const results = new Array(files.length);
+  let cursor = 0;
+  const uploadWorker = async () => {
+    while (cursor < files.length) {
+      const index = cursor++;
+      const file = files[index];
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        results[index] = {
+          status: 'fulfilled',
+          value: await api('/api/documents', { method: 'POST', body: form })
+        };
+      } catch (reason) {
+        results[index] = { status: 'rejected', reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, uploadWorker));
+
   const documentIds = [];
   results.forEach((result, index) => {
     if (result.status === 'fulfilled') {
@@ -245,19 +263,32 @@ async function uploadBatch(files) {
     await loadDocuments(false);
     await loadJobs();
   } catch (error) {
-    toast(error.message, 'err');
+    await loadDocuments(false);
+    toast(`已上传 ${documentIds.length} 份，入队失败：${error.message}`, 'err');
   }
 }
 
 let jobsLoading = false;
+const SETTLED_STATUS = new Set(['succeeded', 'failed', 'cancelled']);
 async function loadJobs() {
   if (jobsLoading) return;
   jobsLoading = true;
   try {
+    const previous = new Map(state.jobs.map((job) => [job.id, job.status]));
     const data = await api('/api/jobs');
-    state.jobs = data.jobs || [];
+    const jobs = data.jobs || [];
+    const newlySettled = jobs.filter(
+      (job) => SETTLED_STATUS.has(job.status) && previous.get(job.id) !== job.status
+    );
+    state.jobs = jobs;
     state.queueConcurrency = Number(data.concurrency || state.queueConcurrency || 1);
     renderQueue();
+    if (newlySettled.length) {
+      await loadDocuments(false);
+      if (state.selectedId && newlySettled.some((job) => job.documentId === state.selectedId)) {
+        await openDocument(state.selectedId);
+      }
+    }
   } catch (_error) {
     // 轮询失败不打扰用户，下次再试
   } finally {
@@ -265,25 +296,21 @@ async function loadJobs() {
   }
 }
 
+let lastJobSignature = '';
 function renderQueue() {
   const list = $('#jobList');
   if (!list) return;
   const jobs = state.jobs;
-  const done = jobs.filter((job) => ['succeeded', 'failed', 'cancelled'].includes(job.status)).length;
+  const done = jobs.filter((job) => SETTLED_STATUS.has(job.status)).length;
   const running = jobs.filter((job) => job.status === 'running').length;
-  $('#queueSummary').textContent = jobs.length
+  const summary = jobs.length
     ? `${done}/${jobs.length} 完成 · ${running}/${state.queueConcurrency} 处理中`
     : '空闲';
-  $('#queueBar').style.width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
-
-  if (!jobs.length) {
-    list.innerHTML = '<div class="job-empty">暂无任务。批量上传后会出现在这里。</div>';
-    return;
-  }
+  const width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
   const statusLabel = {
     queued: '排队', running: '处理中', succeeded: '成功', failed: '失败', cancelled: '已取消'
   };
-  list.innerHTML = jobs.map((job) => {
+  const html = jobs.length ? jobs.map((job) => {
     const actions = [
       job.status === 'failed' ? `<button class="job-btn" data-job-act="retry" data-id="${esc(job.id)}">重试</button>` : '',
       job.status === 'queued' ? `<button class="job-btn" data-job-act="cancel" data-id="${esc(job.id)}">取消</button>` : ''
@@ -296,8 +323,14 @@ function renderQueue() {
       ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ''}
       ${actions}
     </div>`;
-  }).join('');
+  }).join('') : '<div class="job-empty">暂无任务。批量上传后会出现在这里。</div>';
 
+  const signature = JSON.stringify([summary, width, html]);
+  if (signature === lastJobSignature) return;
+  lastJobSignature = signature;
+  $('#queueSummary').textContent = summary;
+  $('#queueBar').style.width = width;
+  list.innerHTML = html;
   list.querySelectorAll('[data-job-act]').forEach((button) => {
     button.addEventListener('click', () => jobAction(button.dataset.jobAct, button.dataset.id));
   });

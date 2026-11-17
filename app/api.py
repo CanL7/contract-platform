@@ -169,9 +169,15 @@ async def create_jobs(request: Request):
     if not isinstance(ids, list) or not ids:
         raise PlatformError(400, "invalid_document_ids", "documentIds 必须是非空数组")
     document_ids = [str(item) for item in ids]
-    for document_id in document_ids:
-        if not store.get_document(document_id):
-            raise PlatformError(404, "document_not_found", f"文档不存在：{document_id}")
+    if len(document_ids) > store.MAX_JOBS_PER_BATCH:
+        raise PlatformError(
+            400, "too_many_documents",
+            f"一次最多入队 {store.MAX_JOBS_PER_BATCH} 份，当前 {len(document_ids)} 份",
+        )
+    names = store.document_names(document_ids)
+    missing = [document_id for document_id in document_ids if document_id not in names]
+    if missing:
+        raise PlatformError(404, "document_not_found", f"文档不存在：{missing[0]}")
     jobs = queue.enqueue(document_ids, body.get("model"), str(body.get("scope") or "general"))
     return JSONResponse(status_code=202, content={"ok": True, "jobs": jobs})
 

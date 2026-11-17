@@ -165,7 +165,12 @@ def test_jobs() -> None:
             ).json()
             check("批量入队", len(created["jobs"]) == 3
                   and all(job["status"] == "queued" for job in created["jobs"]))
+            check("文档名一致", created["jobs"][0]["documentName"] == "purchase_sample.txt")
             check("任务列表", len(client.get("/api/jobs").json()["jobs"]) == 3)
+            too_many = client.post(
+                "/api/jobs", json={"documentIds": [document_ids[0]] * 101}
+            )
+            check("超限返回400", too_many.status_code == 400)
 
             first_id = created["jobs"][0]["id"]
             failed_id = created["jobs"][1]["id"]
@@ -196,6 +201,28 @@ def test_jobs() -> None:
             check("恢复遗留任务", queue.recover() >= 1)
             jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
             check("重启状态不丢", jobs[first_id]["status"] == "queued")
+            check("恢复清旧结果", jobs[first_id]["extractionId"] is None)
+            client.post(f"/api/jobs/{first_id}/cancel")
+
+            with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
+                extra = client.post(
+                    "/api/documents", files={"file": ("purchase_sample.txt", handle, "text/plain")}
+                ).json()
+            extra_job = client.post(
+                "/api/jobs", json={"documentIds": [extra["document"]["id"]]}
+            ).json()["jobs"][0]
+            original_finish = store.finish_job
+
+            def flaky_finish(job_id, status, extraction_id=None, error=None):
+                if status == "succeeded":
+                    raise RuntimeError("写库故障")
+                return original_finish(job_id, status, extraction_id, error)
+
+            with patch("app.store.finish_job", side_effect=flaky_finish):
+                queue.drain_once()
+            jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
+            check("写库失败可重试", jobs[extra_job["id"]]["status"] == "failed"
+                  and "写库故障" in jobs[extra_job["id"]]["error"])
 
 
 def main() -> int:
