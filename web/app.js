@@ -7,11 +7,14 @@ const state = {
   fields: [],
   models: [],
   documents: [],
+  jobs: [],
+  queueConcurrency: 1,
   rules: [],
   selectedId: null,
   currentDoc: null,
   extraction: null,
-  editingRule: null
+  editingRule: null,
+  historyRuleId: null
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -69,7 +72,11 @@ function toast(text, kind = '') {
 async function init() {
   bindGlobal();
   await Promise.all([loadHealth(), loadRules()]);
-  await loadDocuments(true);
+  await Promise.all([loadDocuments(true), loadJobs()]);
+  const pollMs = Math.max(500, Number(state.health?.queuePollSeconds || 1) * 1000);
+  setInterval(() => {
+    if (!document.hidden && state.view === 'documents') loadJobs();
+  }, pollMs);
   const initial = location.hash.slice(1);
   if (['documents', 'rules', 'settings'].includes(initial) && initial !== 'documents') {
     showView(initial);
@@ -82,6 +89,7 @@ async function loadHealth() {
     state.health = health;
     state.fields = health.fields || [];
     state.models = health.models || [];
+    state.queueConcurrency = Number(health.queueConcurrency || 1);
     fillModels(health.defaultModel);
   } catch (error) {
     toast(`无法连接服务：${error.message}`, 'err');
@@ -104,19 +112,21 @@ function bindGlobal() {
     button.addEventListener('click', () => showView(button.dataset.view));
   });
   $('#fileInput').addEventListener('change', (event) => {
-    const file = event.target.files?.[0];
+    const files = Array.from(event.target.files || []);
     event.target.value = '';
-    if (file) uploadAndExtract(file);
+    if (files.length) uploadBatch(files);
   });
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
+  $('#historyClose').addEventListener('click', closeHistoryModal);
+  $('#historyCancel').addEventListener('click', closeHistoryModal);
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeModal();
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); }
   });
 }
 
@@ -125,7 +135,7 @@ function showView(view) {
   $$('.view').forEach((section) => { section.hidden = section.id !== `${view}View`; });
   $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
   if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
-  if (view === 'documents') loadDocuments(false);
+  if (view === 'documents') { loadDocuments(false); loadJobs(); }
   if (view === 'rules') loadRules();
   if (view === 'settings') loadSettings();
 }
@@ -213,26 +223,131 @@ async function removeDocument(documentId) {
   }
 }
 
-async function uploadAndExtract(file) {
+async function uploadBatch(files) {
   const model = $('#extractModel').value;
-  toast(`正在上传「${file.name}」…`);
+  const concurrency = Math.min(3, files.length);
+  toast(`正在上传 ${files.length} 份合同…`);
+  const results = new Array(files.length);
+  let cursor = 0;
+  const uploadWorker = async () => {
+    while (cursor < files.length) {
+      const index = cursor++;
+      const file = files[index];
+      const form = new FormData();
+      form.append('file', file);
+      try {
+        results[index] = {
+          status: 'fulfilled',
+          value: await api('/api/documents', { method: 'POST', body: form })
+        };
+      } catch (reason) {
+        results[index] = { status: 'rejected', reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, uploadWorker));
+
+  const documentIds = [];
+  results.forEach((result, index) => {
+    if (result.status === 'fulfilled') {
+      documentIds.push(result.value.document.id);
+    } else {
+      toast(`「${files[index].name}」上传失败：${result.reason.message}`, 'err');
+    }
+  });
+  if (!documentIds.length) return;
   try {
-    const form = new FormData();
-    form.append('file', file);
-    const uploaded = await api('/api/documents', { method: 'POST', body: form });
-    toast('解析完成，正在抽取字段…');
-    const result = await api(`/api/documents/${uploaded.document.id}/extract`, {
+    await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model })
+      body: JSON.stringify({ documentIds, model })
     });
-    showView('documents');
-    selectRow(uploaded.document.id);
-    renderDetail(uploaded.document, result.extraction);
+    toast(`已加入队列 ${documentIds.length} 项`);
     await loadDocuments(false);
-    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+    await loadJobs();
+  } catch (error) {
+    await loadDocuments(false);
+    toast(`已上传 ${documentIds.length} 份，入队失败：${error.message}`, 'err');
+  }
+}
+
+let jobsLoading = false;
+const SETTLED_STATUS = new Set(['succeeded', 'failed', 'cancelled']);
+async function loadJobs() {
+  if (jobsLoading) return;
+  jobsLoading = true;
+  try {
+    const previous = new Map(state.jobs.map((job) => [job.id, job.status]));
+    const data = await api('/api/jobs');
+    const jobs = data.jobs || [];
+    const newlySettled = jobs.filter(
+      (job) => SETTLED_STATUS.has(job.status) && previous.get(job.id) !== job.status
+    );
+    state.jobs = jobs;
+    state.queueConcurrency = Number(data.concurrency || state.queueConcurrency || 1);
+    renderQueue();
+    if (newlySettled.length) {
+      await loadDocuments(false);
+      if (state.selectedId && newlySettled.some((job) => job.documentId === state.selectedId)) {
+        await openDocument(state.selectedId);
+      }
+    }
+  } catch (_error) {
+    // 轮询失败不打扰用户，下次再试
+  } finally {
+    jobsLoading = false;
+  }
+}
+
+let lastJobSignature = '';
+function renderQueue() {
+  const list = $('#jobList');
+  if (!list) return;
+  const jobs = state.jobs;
+  const done = jobs.filter((job) => SETTLED_STATUS.has(job.status)).length;
+  const running = jobs.filter((job) => job.status === 'running').length;
+  const summary = jobs.length
+    ? `${done}/${jobs.length} 完成 · ${running}/${state.queueConcurrency} 处理中`
+    : '空闲';
+  const width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
+  const statusLabel = {
+    queued: '排队', running: '处理中', succeeded: '成功', failed: '失败', cancelled: '已取消'
+  };
+  const html = jobs.length ? jobs.map((job) => {
+    const actions = [
+      job.status === 'failed' ? `<button class="job-btn" data-job-act="retry" data-id="${esc(job.id)}">重试</button>` : '',
+      job.status === 'queued' ? `<button class="job-btn" data-job-act="cancel" data-id="${esc(job.id)}">取消</button>` : ''
+    ].join('');
+    return `<div class="job-row">
+      <div class="job-main">
+        <span class="job-name">${esc(job.documentName)}</span>
+        <span class="job-status ${esc(job.status)}">${statusLabel[job.status] || esc(job.status)}</span>
+      </div>
+      ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ''}
+      ${actions}
+    </div>`;
+  }).join('') : '<div class="job-empty">暂无任务。批量上传后会出现在这里。</div>';
+
+  const signature = JSON.stringify([summary, width, html]);
+  if (signature === lastJobSignature) return;
+  lastJobSignature = signature;
+  $('#queueSummary').textContent = summary;
+  $('#queueBar').style.width = width;
+  list.innerHTML = html;
+  list.querySelectorAll('[data-job-act]').forEach((button) => {
+    button.addEventListener('click', () => jobAction(button.dataset.jobAct, button.dataset.id));
+  });
+}
+
+async function jobAction(action, jobId) {
+  try {
+    if (action === 'retry') await api(`/api/jobs/${jobId}/retry`, { method: 'POST' });
+    if (action === 'cancel') await api(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
+    toast(action === 'retry' ? '已重新排队' : '已取消');
+    await loadJobs();
   } catch (error) {
     toast(error.message, 'err');
+    await loadJobs();
   }
 }
 
@@ -375,16 +490,14 @@ function renderDetail(doc, extraction) {
 
 async function rerunExtraction(documentId) {
   const model = $('#extractModel').value;
-  toast('正在重新抽取…');
   try {
-    const result = await api(`/api/documents/${documentId}/extract`, {
+    await api(`/api/documents/${documentId}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ model })
     });
-    renderDetail(state.currentDoc, result.extraction);
-    await loadDocuments(false);
-    toast(`抽取完成，用时 ${(result.extraction.latencyMs / 1000).toFixed(1)} 秒`);
+    toast('已重新排队抽取');
+    await loadJobs();
   } catch (error) {
     toast(error.message, 'err');
   }
@@ -442,7 +555,7 @@ function renderRules() {
   list.innerHTML = state.rules.map((rule) => `
     <div class="rule-row">
       <div>
-        <div class="title">${esc(rule.title)}</div>
+        <div class="title">${esc(rule.title)} <span class="version">v${esc(rule.version || 1)}</span></div>
         <div class="content">${esc(rule.content)}</div>
         <div class="tags">
           <span>${esc(rule.scope || 'general')}</span>
@@ -454,6 +567,7 @@ function renderRules() {
       <div class="priority">${rule.priority}</div>
       <div class="rule-actions">
         <button data-act="toggle" data-id="${esc(rule.id)}" type="button">${rule.status === 'active' ? '停用' : '启用'}</button>
+        <button data-act="history" data-id="${esc(rule.id)}" type="button">历史</button>
         <button data-act="edit" data-id="${esc(rule.id)}" type="button">编辑</button>
         <button data-act="delete" data-id="${esc(rule.id)}" type="button">删除</button>
       </div>
@@ -464,6 +578,7 @@ function renderRules() {
       const rule = state.rules.find((item) => item.id === button.dataset.id);
       if (!rule) return;
       if (button.dataset.act === 'edit') openRuleModal(rule);
+      if (button.dataset.act === 'history') openHistoryModal(rule);
       if (button.dataset.act === 'delete') deleteRule(rule.id);
       if (button.dataset.act === 'toggle') toggleRule(rule);
     });
@@ -511,6 +626,50 @@ function openRuleModal(rule) {
 function closeModal() {
   $('#modal').hidden = true;
   state.editingRule = null;
+}
+
+async function openHistoryModal(rule) {
+  // 记录当前弹窗对应的规则；关闭或切换到别的规则后，旧请求结果直接丢弃，避免竞态覆盖。
+  state.historyRuleId = rule.id;
+  $('#historyTitle').textContent = `规则历史 · ${rule.title}`;
+  const list = $('#historyList');
+  list.innerHTML = '<div class="history-empty">加载中…</div>';
+  $('#historyModal').hidden = false;
+  try {
+    const data = await api(`/api/rules/${encodeURIComponent(rule.id)}/versions`);
+    if (state.historyRuleId !== rule.id) return; // 规则已切换/弹窗已关，丢弃过期响应
+    if (!data.versions || !data.versions.length) {
+      list.innerHTML = '<div class="history-empty">这条规则还没有变更历史，当前是 v1。</div>';
+      return;
+    }
+    list.innerHTML = data.versions.map((version) => {
+      const snapshot = version.snapshot || {};
+      const source = snapshot.source || {};
+      const sourceText = source.note || source.url || '—';
+      return `
+        <div class="history-item">
+          <div class="history-head">
+            <strong>v${esc(version.version)}</strong>
+            <span>${esc(fmtDate(version.changedAt))}</span>
+          </div>
+          <div class="history-note">${esc(version.changeNote || '—')}</div>
+          <div class="history-snapshot">
+            <div>标题：${esc(snapshot.title || '—')}</div>
+            <div>内容：${esc(snapshot.content || '—')}</div>
+            <div>状态：${esc(STATUS_LABEL[snapshot.status] || snapshot.status || '—')} · 优先级：${esc(snapshot.priority ?? 50)} · 范围：${esc(snapshot.scope || 'general')}</div>
+            <div>来源：${esc(sourceText)}</div>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (error) {
+    if (state.historyRuleId !== rule.id) return; // 过期请求的错误也不覆盖当前弹窗
+    list.innerHTML = `<div class="history-empty">加载失败：${esc(error.message)}</div>`;
+  }
+}
+
+function closeHistoryModal() {
+  $('#historyModal').hidden = true;
+  state.historyRuleId = null; // 关闭即作废旧请求，重开时不会拿到上一规则的残留结果
 }
 
 async function saveRule() {
@@ -566,7 +725,12 @@ async function importRules() {
       })
     });
     $('#importText').value = '';
-    showNotice('#ruleNotice', '', `已导入 ${result.count} 条草稿，确认后启用`);
+    const skipped = result.skipped?.length || 0;
+    const conflicts = result.conflicts?.length || 0;
+    let message = `已导入 ${result.count} 条草稿，确认后启用`;
+    if (skipped) message += `；跳过重复 ${skipped} 条`;
+    if (conflicts) message += `；疑似冲突 ${conflicts} 条`;
+    showNotice('#ruleNotice', '', message);
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
