@@ -44,6 +44,168 @@ def _clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
+# ====================== 新增：PDF 文本清洗核心函数（可单独测试） ======================
+
+def _reorder_multi_column(page: pymupdf.Page) -> str:
+    """
+    优化版：通过文本块x坐标聚类识别分栏，按阅读顺序拼接
+    适配不同栏宽、不同栏间距的双栏布局，减少串行
+    """
+    try:
+        blocks = page.get_text("blocks")
+        text_blocks = [b for b in blocks if b[6] == 0 and b[4].strip()]
+        if not text_blocks:
+            return page.get_text("text")
+
+        # 提取所有文本块的左x坐标，排序后找分栏间隙
+        x0_list = sorted([b[0] for b in text_blocks])
+        if len(x0_list) < 4:
+            # 文本块太少，直接按y排序返回
+            text_blocks.sort(key=lambda b: b[1])
+            return "\n".join([b[4].strip() for b in text_blocks])
+
+        # 计算相邻x坐标的差值，找最大的间隙作为分栏分界
+        max_gap = 0
+        split_x = x0_list[len(x0_list)//2]
+        for i in range(1, len(x0_list)):
+            gap = x0_list[i] - x0_list[i-1]
+            if gap > max_gap:
+                max_gap = gap
+                split_x = (x0_list[i] + x0_list[i-1]) / 2
+
+        page_width = page.rect.width
+        # 最大间隙超过页面宽度10%，判定为双栏
+        if max_gap > page_width * 0.1:
+            left_blocks = [b for b in text_blocks if b[0] < split_x]
+            right_blocks = [b for b in text_blocks if b[0] >= split_x]
+
+            # 每栏内部按y坐标从上到下排序
+            left_blocks.sort(key=lambda b: b[1])
+            right_blocks.sort(key=lambda b: b[1])
+
+            left_text = "\n".join([b[4].strip() for b in left_blocks])
+            right_text = "\n".join([b[4].strip() for b in right_blocks])
+            return f"{left_text}\n\n{right_text}"
+        else:
+            # 判定为单栏，按y排序
+            text_blocks.sort(key=lambda b: b[1])
+            return "\n".join([b[4].strip() for b in text_blocks])
+    except Exception:
+        return page.get_text("text")
+
+
+
+def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) -> list[Page]:
+    """
+    识别并移除全局重复的页眉、页脚与页码
+    :param pages: 原始 Page 列表
+    :param repeat_threshold: 重复页面占比阈值，超过则判定为全局页眉/页脚
+    :return: 清理后的 Page 列表，保留原页码
+    """
+    if len(pages) < 2:
+        return pages
+
+    page_count = len(pages)
+    line_frequency = {}
+
+    # 统计每页前 3 行、后 3 行的出现频次
+    for page in pages:
+        lines = [line.strip() for line in page.text.split("\n") if line.strip()]
+        if not lines:
+            continue
+        for line in lines[:3]:
+            line_frequency[line] = line_frequency.get(line, 0) + 1
+        for line in lines[-3:]:
+            line_frequency[line] = line_frequency.get(line, 0) + 1
+
+    # 筛选全局高频重复行（页眉/页脚）
+    global_hf_lines = {
+        line for line, count in line_frequency.items()
+        if count / page_count >= repeat_threshold
+    }
+
+    # 页码正则：覆盖数字、中英文、分式等常见页码格式
+    page_num_pattern = re.compile(
+        r"^\s*(第\s*\d+\s*页|Page\s*\d+|\d+\s*/\s*\d+|\d+)\s*$",
+        re.IGNORECASE
+    )
+
+    # 逐页清理
+    cleaned_pages = []
+    for page in pages:
+        lines = page.text.split("\n")
+        filtered_lines = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped in global_hf_lines:
+                continue
+            if page_num_pattern.match(stripped):
+                continue
+            filtered_lines.append(line)
+
+        cleaned_text = "\n".join(filtered_lines).strip()
+        cleaned_pages.append(Page(page.number, cleaned_text))
+
+    return cleaned_pages
+
+
+def _merge_paragraph_lines(text: str) -> str:
+    """
+    合并段内断行，保留段落边界
+    规则：
+    1. 空行作为明确的段落分隔
+    2. 行尾为结束标点时，下一行视为新段落
+    3. 行首为序号/章节标识时，视为新段落
+    4. 其余情况视为段内换行，直接拼接
+    """
+    if not text:
+        return ""
+
+    lines = text.split("\n")
+    paragraphs = []
+    current_para = []
+
+    # 中英文句子结束标点
+    end_punct = {"。", "！", "？", "；", "：", ".", "!", "?", ";", ":"}
+    # 段落起始标识：中文序号、数字序号、章节条款开头
+    para_start_pattern = re.compile(
+        r"^(\s+|[一二三四五六七八九十]+[、.．]|\d+[、.．]|第[一二三四五六七八九十\d]+[章节条款])"
+    )
+
+    for line in lines:
+        stripped = line.strip()
+
+        # 空行：结束当前段落
+        if not stripped:
+            if current_para:
+                paragraphs.append("".join(current_para))
+                current_para = []
+            continue
+
+        # 匹配段落起始标识，开启新段落
+        if current_para and para_start_pattern.match(stripped):
+            paragraphs.append("".join(current_para))
+            current_para = [stripped]
+            continue
+
+        # 上一行以结束标点结尾，当前行视为新段落
+        if current_para and current_para[-1][-1] in end_punct:
+            paragraphs.append("".join(current_para))
+            current_para = [stripped]
+        else:
+            # 段内换行，直接拼接
+            current_para.append(stripped)
+
+    # 处理最后一段
+    if current_para:
+        paragraphs.append("".join(current_para))
+
+    return "\n\n".join(paragraphs)
+
+
+# ==============================================================================
+
+
 def _parse_pdf(data: bytes) -> tuple[list[Page], list[str]]:
     try:
         document = pymupdf.open(stream=data, filetype="pdf")
@@ -53,22 +215,42 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str]]:
     try:
         if document.page_count > MAX_PAGES:
             raise PlatformError(413, "document_too_long", f"PDF 共 {document.page_count} 页，超过 {MAX_PAGES} 页上限")
-        pages = [Page(index + 1, _clean(document[index].get_text("text")))
-                 for index in range(document.page_count)]
+
+        # ---------- 新增：PDF 解析+清洗全流程 ----------
+        pages = []
+        for index in range(document.page_count):
+            page_obj = document[index]
+            # 步骤1：多栏布局重排
+            raw_text = _reorder_multi_column(page_obj)
+            # 步骤2：基础文本清洗
+            cleaned_text = _clean(raw_text)
+            pages.append(Page(index + 1, cleaned_text))
+
+        # 步骤3：移除全局页眉页脚与页码
+        pages = _remove_headers_footers(pages)
+
+        # 步骤4：合并段内断行，保留段落边界
+        pages = [
+            Page(page.number, _merge_paragraph_lines(page.text))
+            for page in pages
+        ]
+        # -------------------------------------------------
+
+        # 过滤空页
+        pages = [page for page in pages if page.text]
+
+        total = sum(len(page.text) for page in pages)
+        if total < 50:
+            raise PlatformError(
+                422, "scanned_pdf_unsupported",
+                "PDF 中没有可提取的文字，可能是扫描件。当前版本尚未接入 OCR，请提供电子版或先做文字识别。",
+            )
+        warnings = []
+        if total / max(len(pages), 1) < 30:
+            warnings.append("文本密度偏低，部分页面可能是图片，建议核对原文")
+        return pages, warnings
     finally:
         document.close()
-
-    pages = [page for page in pages if page.text]
-    total = sum(len(page.text) for page in pages)
-    if total < 50:
-        raise PlatformError(
-            422, "scanned_pdf_unsupported",
-            "PDF 中没有可提取的文字，可能是扫描件。当前版本尚未接入 OCR，请提供电子版或先做文字识别。",
-        )
-    warnings = []
-    if total / max(len(pages), 1) < 30:
-        warnings.append("文本密度偏低，部分页面可能是图片，建议核对原文")
-    return pages, warnings
 
 
 def _parse_docx(data: bytes) -> tuple[list[Page], list[str]]:
