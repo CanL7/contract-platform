@@ -75,6 +75,31 @@ def test_import_dedup() -> None:
     check("同批次重复只入一条", len(result2) == 1, str(len(result2)))
 
 
+def test_all_duplicate_no_error() -> None:
+    """high 修复：重新导入一批全是重复的规则，不应抛 400，且要带回跳过明细。"""
+    dup_text = "全部重复测试规则：本合同签署地约定为深圳市南山区人民法院管辖。"
+    rules.create({"content": dup_text, "status": "active"})
+
+    try:
+        result = rules.import_text(dup_text, "general", [], {"type": "manual"})
+        check("全部重复不报错", True)
+        check("全部重复时入库数为0", len(result) == 0, str(len(result)))
+        check("全部重复时跳过明细保留", len(result.skipped) == 1, str(len(result.skipped)))
+    except Exception as exc:  # noqa: BLE001
+        check("全部重复不报错", False, f"{type(exc).__name__}: {exc}")
+
+
+def test_noop_update_no_version() -> None:
+    """medium 修复：无实质变更的保存不应刷版本号、不应留快照。"""
+    rule = rules.create({"content": "无变更测试规则：违约金按日万分之五计算。", "status": "active"})
+    rid = rule["id"]
+    before = rule_history.current_version(rid)
+
+    rules.update(rid, {"content": "无变更测试规则：违约金按日万分之五计算。"})
+    check("无实质变更版本不变", rule_history.current_version(rid) == before)
+    check("无实质变更不留快照", len(rule_history.list_versions(rid)) == 0)
+
+
 def test_conflict_detect() -> None:
     base = "合同金额必须逐字照抄原文，保留币种和大小写写法，不得换算或取整。"
     # 改动少量词 → 落在 0.6~0.9 区间，判疑似冲突
@@ -97,6 +122,8 @@ def cleanup() -> None:
 if __name__ == "__main__":
     test_history_on_update()
     test_import_dedup()
+    test_all_duplicate_no_error()
+    test_noop_update_no_version()
     test_conflict_detect()
     cleanup()
     if failures:
