@@ -143,6 +143,21 @@ async def document_detail(document_id: str):
     return {"document": document, "extractions": [{key: value for key, value in run.items()} for run in runs]}
 
 
+@app.get("/api/documents/{document_id}/text")
+async def document_text(document_id: str, page: int = 1):
+    document = store.get_document(document_id)
+    if not document:
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    path = Path(document["storedPath"])
+    if not path.exists():
+        raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+    parsed = parse_document(document["filename"], path.read_bytes())
+    page_obj = next((item for item in parsed.pages if item.number == page), None)
+    if page_obj is None:
+        raise PlatformError(404, "page_not_found", f"第 {page} 页不存在或没有可提取文字")
+    return {"page": page_obj.number, "text": page_obj.text, "total": len(parsed.pages)}
+
+
 @app.delete("/api/documents/{document_id}")
 async def delete_document(document_id: str):
     document = store.get_document(document_id)
@@ -240,6 +255,8 @@ async def review_extraction(request: Request, extraction_id: str):
             "value": text,
             "quote": previous.get("quote") or "",
             "page": previous.get("page"),
+            "offsetStart": previous.get("offsetStart"),
+            "offsetEnd": previous.get("offsetEnd"),
             "verified": True,
             "reviewed": True,
         }

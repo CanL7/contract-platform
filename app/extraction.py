@@ -59,6 +59,43 @@ def verify_quote(quote: str, source: str) -> tuple[bool, str]:
     return True, ""
 
 
+_ELLIPSIS_RE = re.compile(r"…{1,3}|\.{3,}")
+_WS_SPLIT_RE = re.compile(r"(\s+)")
+
+
+def _flexible_pattern(text: str) -> str:
+    """把 text 转成正则片段：空白可匹配任意空白，其余字面匹配。"""
+    return "".join(
+        r"\s+" if part.isspace() else re.escape(part)
+        for part in _WS_SPLIT_RE.split(text)
+    )
+
+
+def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
+    """在页文本中定位 quote 的字符区间 [start, end)，找不到返回 None。"""
+    quote = (quote or "").strip().strip("“”\"'")
+    if not quote:
+        return None
+
+    index = page_text.find(quote)
+    if index >= 0:
+        return index, index + len(quote)
+
+    pieces = [piece for piece in _ELLIPSIS_RE.split(quote) if piece.strip()]
+    if len(pieces) >= 2:
+        first = re.search(_flexible_pattern(pieces[0]), page_text, re.S)
+        last = None
+        for match in re.finditer(_flexible_pattern(pieces[-1]), page_text, re.S):
+            last = match
+        if first and last and first.start() <= last.start():
+            return first.start(), last.end()
+
+    match = re.search(_flexible_pattern(quote), page_text, re.S)
+    if match:
+        return match.start(), match.end()
+    return None
+
+
 def parse_json_block(text: str) -> Any:
     cleaned = re.sub(r"```(?:json)?|```", "", text or "").strip()
     start, end = cleaned.find("{"), cleaned.rfind("}")
@@ -68,8 +105,9 @@ def parse_json_block(text: str) -> Any:
 
 
 class Extractor:
-    def __init__(self, llm: ChatOpenAI):
+    def __init__(self, llm: ChatOpenAI, pages: dict[int, str] | None = None):
         self.llm = llm
+        self.pages = pages or {}
         self._structured = llm.with_structured_output(ChunkExtraction, method="function_calling")
 
     def extract_chunk(self, chunk: Chunk, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -93,8 +131,11 @@ class Extractor:
             page = getattr(hit, "page", None)
             if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
                 page = chunk.page_start
+            offset = locate_quote(self.pages.get(page, ""), quote) if verified else None
             results.append({"key": key, "value": value, "quote": quote, "page": page,
-                            "chunk": chunk.index, "verified": verified, "reason": reason})
+                            "chunk": chunk.index, "verified": verified, "reason": reason,
+                            "offsetStart": offset[0] if offset else None,
+                            "offsetEnd": offset[1] if offset else None})
         return results
 
     def _fallback(self, system: str, chunk: Chunk) -> list[FieldHit]:
@@ -140,6 +181,8 @@ def merge(hits: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, An
             "value": value,
             "quote": best["quote"],
             "page": best["page"],
+            "offsetStart": best.get("offsetStart"),
+            "offsetEnd": best.get("offsetEnd"),
             "verified": True,
             "candidates": len(items),
         }

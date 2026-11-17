@@ -35,8 +35,9 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
         int(CONFIG["maxChunks"]),
     )
 
+    pages_by_number = {page.number: page.text for page in parsed.pages}
     choice = resolve_model(model_alias)
-    extractor = Extractor(build_llm(choice, int(CONFIG["maxTokens"])))
+    extractor = Extractor(build_llm(choice, int(CONFIG["maxTokens"])), pages_by_number)
 
     per_chunk_rules: dict[int, list[dict[str, Any]]] = {}
     rule_index: dict[str, dict[str, Any]] = {}
