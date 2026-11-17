@@ -32,6 +32,19 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+class ImportResult(list):
+    """导入结果：行为与普通 list 完全一致（兼容旧调用），额外携带去重/冲突提示。
+
+    - skipped：判定为重复、未入库的条目
+    - conflicts：疑似冲突、已入库但需要人工关注的条目
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.skipped: list[dict[str, Any]] = []
+        self.conflicts: list[dict[str, Any]] = []
+
+
 def seed_defaults() -> None:
     if store.list_rules():
         return
@@ -70,10 +83,16 @@ def create(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def update(rule_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+    from . import rule_history  # 延迟导入，避免与 rule_history 循环依赖
+
     existing = store.get_rule(rule_id)
     if not existing:
         raise PlatformError(404, "rule_not_found", "规则不存在")
     merged = _sanitize({**existing, **patch})
+    # 改动前先存一份完整快照，供“何时改、改了什么”回查
+    changed = [key for key in merged if merged.get(key) != existing.get(key)]
+    note = "变更字段：" + "、".join(changed) if changed else "无实质变更"
+    rule_history.record_version(rule_id, existing, note)
     return store.update_rule(rule_id, merged) or {}
 
 
@@ -82,28 +101,41 @@ def delete(rule_id: str) -> None:
         raise PlatformError(404, "rule_not_found", "规则不存在")
 
 
-def import_text(text: str, scope: str, fields: list[str], source: dict[str, Any]) -> list[dict[str, Any]]:
+def import_text(text: str, scope: str, fields: list[str], source: dict[str, Any]) -> ImportResult:
+    from . import rule_history  # 延迟导入，避免与 rule_history 循环依赖
+
     blocks = [block.strip() for block in re.split(r"\n\s*\n", text or "") if block.strip()]
     if len(blocks) < 2:
         blocks = [line.strip() for line in (text or "").splitlines() if len(line.strip()) >= 8]
-    created: list[dict[str, Any]] = []
+    result = ImportResult()
     seen: set[str] = set()
     for block in blocks:
         normalized = re.sub(r"^\s*[（(]?\d+[)）.、]\s*", "", block).strip()
         if len(normalized) < 6 or normalized in seen:
             continue
         seen.add(normalized)
-        created.append(store.create_rule({
+
+        # 与库内已有规则（含本批次先入库的）比对：重复跳过，疑似冲突仅提示
+        conflicts = rule_history.find_conflicts(normalized, store.list_rules())
+        duplicates = [item for item in conflicts if item["kind"] == "duplicate"]
+        if duplicates:
+            result.skipped.append({"content": normalized, "matches": duplicates})
+            continue
+
+        rule = store.create_rule({
             "title": normalized[:24],
             "content": normalized,
             "scope": scope or "general",
             "fields": fields,
             "source": source or {"type": "manual"},
             "status": "draft",
-        }))
-    if not created:
+        })
+        result.append(rule)
+        if conflicts:
+            result.conflicts.append({"rule": rule, "matches": conflicts})
+    if not result:
         raise PlatformError(400, "empty_import", "没有拆出可用规则，请用空行分隔每条规则")
-    return created
+    return result
 
 
 def search(text: str, scope: str | None = None, fields: list[str] | None = None,
