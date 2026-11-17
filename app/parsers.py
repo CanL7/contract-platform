@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import io
 import re
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from docx import Document
+
+logger = logging.getLogger(__name__)
 
 try:
     import pymupdf
@@ -48,7 +51,7 @@ def _clean(text: str) -> str:
 
 def _reorder_multi_column(page: pymupdf.Page) -> str:
     """
-    优化版：通过文本块x坐标聚类识别分栏，按阅读顺序拼接
+    通过文本块x坐标聚类识别分栏，按阅读顺序拼接
     适配不同栏宽、不同栏间距的双栏布局，减少串行
     """
     try:
@@ -74,8 +77,13 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
                 split_x = (x0_list[i] + x0_list[i-1]) / 2
 
         page_width = page.rect.width
-        # 最大间隙超过页面宽度10%，判定为双栏
-        if max_gap > page_width * 0.1:
+        # 双栏三大约束：间隙足够大 + 间隙靠近页面中线 + 左右块数比例均衡
+        gap_near_center = abs(split_x - page_width / 2) < page_width * 0.2
+        left_count = len([b for b in text_blocks if b[0] < split_x])
+        right_count = len([b for b in text_blocks if b[0] >= split_x])
+        block_balanced = min(left_count, right_count) / max(left_count, right_count) > 0.3
+
+        if max_gap > page_width * 0.1 and gap_near_center and block_balanced:
             left_blocks = [b for b in text_blocks if b[0] < split_x]
             right_blocks = [b for b in text_blocks if b[0] >= split_x]
 
@@ -90,9 +98,9 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
             # 判定为单栏，按y排序
             text_blocks.sort(key=lambda b: b[1])
             return "\n".join([b[4].strip() for b in text_blocks])
-    except Exception:
+    except Exception as e:
+        logger.warning(f"双栏重排失败，回退为原始文本: {str(e)}")
         return page.get_text("text")
-
 
 
 def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) -> list[Page]:
@@ -108,14 +116,13 @@ def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) ->
     page_count = len(pages)
     line_frequency = {}
 
-    # 统计每页前 3 行、后 3 行的出现频次
+    # 统计每页首尾行的出现频次（去重后统计，避免短页重叠重复计数）
     for page in pages:
         lines = [line.strip() for line in page.text.split("\n") if line.strip()]
         if not lines:
             continue
-        for line in lines[:3]:
-            line_frequency[line] = line_frequency.get(line, 0) + 1
-        for line in lines[-3:]:
+        edge_lines = set(lines[:3] + lines[-3:])
+        for line in edge_lines:
             line_frequency[line] = line_frequency.get(line, 0) + 1
 
     # 筛选全局高频重复行（页眉/页脚）
@@ -156,8 +163,16 @@ def _merge_paragraph_lines(text: str) -> str:
     1. 空行作为明确的段落分隔
     2. 行尾为结束标点时，下一行视为新段落
     3. 行首为序号/章节标识时，视为新段落
-    4. 其余情况视为段内换行，直接拼接
+    4. 其余情况视为段内换行，中文直接拼接，英文用空格拼接
     """
+
+    def _is_cjk(text: str) -> bool:
+        """判断文本是否主要包含中日韩字符"""
+        for ch in text:
+            if '\u4e00' <= ch <= '\u9fff':
+                return True
+        return False
+
     if not text:
         return ""
 
@@ -169,7 +184,9 @@ def _merge_paragraph_lines(text: str) -> str:
     end_punct = {"。", "！", "？", "；", "：", ".", "!", "?", ";", ":"}
     # 段落起始标识：中文序号、数字序号、章节条款开头
     para_start_pattern = re.compile(
-        r"^(\s+|[一二三四五六七八九十]+[、.．]|\d+[、.．]|第[一二三四五六七八九十\d]+[章节条款])"
+        r'^[一二三四五六七八九十\d]+[、.．]'
+        r'|^（[一二三四五六七八九十\d]+）'
+        r'|^第[一二三四五六七八九十\d]+[条章节款项]'
     )
 
     for line in lines:
@@ -178,27 +195,40 @@ def _merge_paragraph_lines(text: str) -> str:
         # 空行：结束当前段落
         if not stripped:
             if current_para:
-                paragraphs.append("".join(current_para))
+                # 中文直接拼接，英文/数字用空格拼接，避免单词粘连
+                if _is_cjk(current_para[0]):
+                    paragraphs.append(''.join(current_para))
+                else:
+                    paragraphs.append(' '.join(current_para))
                 current_para = []
             continue
 
         # 匹配段落起始标识，开启新段落
         if current_para and para_start_pattern.match(stripped):
-            paragraphs.append("".join(current_para))
+            if _is_cjk(current_para[0]):
+                paragraphs.append(''.join(current_para))
+            else:
+                paragraphs.append(' '.join(current_para))
             current_para = [stripped]
             continue
 
         # 上一行以结束标点结尾，当前行视为新段落
         if current_para and current_para[-1][-1] in end_punct:
-            paragraphs.append("".join(current_para))
+            if _is_cjk(current_para[0]):
+                paragraphs.append(''.join(current_para))
+            else:
+                paragraphs.append(' '.join(current_para))
             current_para = [stripped]
         else:
-            # 段内换行，直接拼接
+            # 段内换行，加入当前段落
             current_para.append(stripped)
 
     # 处理最后一段
     if current_para:
-        paragraphs.append("".join(current_para))
+        if _is_cjk(current_para[0]):
+            paragraphs.append(''.join(current_para))
+        else:
+            paragraphs.append(' '.join(current_para))
 
     return "\n\n".join(paragraphs)
 
@@ -216,7 +246,7 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str]]:
         if document.page_count > MAX_PAGES:
             raise PlatformError(413, "document_too_long", f"PDF 共 {document.page_count} 页，超过 {MAX_PAGES} 页上限")
 
-        # ---------- 新增：PDF 解析+清洗全流程 ----------
+        # ---------- PDF 解析+清洗全流程 ----------
         pages = []
         for index in range(document.page_count):
             page_obj = document[index]
