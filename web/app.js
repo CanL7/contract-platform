@@ -13,7 +13,8 @@ const state = {
   selectedId: null,
   currentDoc: null,
   extraction: null,
-  editingRule: null
+  editingRule: null,
+  historyRuleId: null
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -628,12 +629,15 @@ function closeModal() {
 }
 
 async function openHistoryModal(rule) {
+  // 记录当前弹窗对应的规则；关闭或切换到别的规则后，旧请求结果直接丢弃，避免竞态覆盖。
+  state.historyRuleId = rule.id;
   $('#historyTitle').textContent = `规则历史 · ${rule.title}`;
   const list = $('#historyList');
   list.innerHTML = '<div class="history-empty">加载中…</div>';
   $('#historyModal').hidden = false;
   try {
     const data = await api(`/api/rules/${encodeURIComponent(rule.id)}/versions`);
+    if (state.historyRuleId !== rule.id) return; // 规则已切换/弹窗已关，丢弃过期响应
     if (!data.versions || !data.versions.length) {
       list.innerHTML = '<div class="history-empty">这条规则还没有变更历史，当前是 v1。</div>';
       return;
@@ -658,12 +662,14 @@ async function openHistoryModal(rule) {
         </div>`;
     }).join('');
   } catch (error) {
+    if (state.historyRuleId !== rule.id) return; // 过期请求的错误也不覆盖当前弹窗
     list.innerHTML = `<div class="history-empty">加载失败：${esc(error.message)}</div>`;
   }
 }
 
 function closeHistoryModal() {
   $('#historyModal').hidden = true;
+  state.historyRuleId = null; // 关闭即作废旧请求，重开时不会拿到上一规则的残留结果
 }
 
 async function saveRule() {
