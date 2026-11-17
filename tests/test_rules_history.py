@@ -1,0 +1,170 @@
+"""规则历史版本 + 导入去重冲突 的专项测试。
+
+用独立临时库，不污染 data/ 下的正式数据。
+运行：.venv/Scripts/python tests/test_rules_history.py
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+# 必须在 import app 之前指定临时库
+_tmp = tempfile.NamedTemporaryFile(prefix="rules_history_", suffix=".db", delete=False)
+_tmp.close()
+os.environ["PLATFORM_DB"] = _tmp.name
+
+from app import rule_history, rules, store  # noqa: E402
+
+failures: list[str] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    print(("PASS " if condition else "FAIL ") + name + (f" :: {detail}" if detail and not condition else ""))
+    if not condition:
+        failures.append(name)
+
+
+def test_history_on_update() -> None:
+    store.init_db()
+    rule = rules.create({
+        "content": "合同金额必须逐字照抄原文，保留币种写法。",
+        "fields": ["amount"], "status": "active",
+    })
+    rid = rule["id"]
+    check("新建规则初版=1", rule_history.current_version(rid) == 1)
+    check("新建后无历史", len(rule_history.list_versions(rid)) == 0)
+
+    rules.update(rid, {"content": "合同金额按大写金额照抄，不得换算。"})
+    check("改一次后版本=2", rule_history.current_version(rid) == 2)
+    versions = rule_history.list_versions(rid)
+    check("改一次留一条历史", len(versions) == 1, str(len(versions)))
+    check("历史版本号=1", versions[0]["version"] == 1)
+    check("快照是改前内容", versions[0]["snapshot"]["content"] == rule["content"],
+          versions[0]["snapshot"]["content"])
+    check("变更说明记录字段", "content" in versions[0]["changeNote"], versions[0]["changeNote"])
+
+    rules.update(rid, {"priority": 99})
+    check("改两次后版本=3", rule_history.current_version(rid) == 3)
+    check("历史两条按版本倒序", [v["version"] for v in rule_history.list_versions(rid)] == [2, 1])
+    check("最新快照是第二次改前内容",
+          rule_history.list_versions(rid)[0]["snapshot"]["priority"] != 99)
+
+
+def test_import_dedup() -> None:
+    existing = "争议解决必须写明管辖法院，仲裁机构需具体到名称。"
+    rules.create({"content": existing, "status": "active"})
+
+    # 一条与库内完全重复 + 一条全新 → 重复的被拦，新的入库
+    result = rules.import_text(
+        existing + "\n\n全新规则：签署日期必须写明年月日完整格式不得省略。",
+        "general", [], {"type": "manual"},
+    )
+    check("重复规则被跳过", len(result.skipped) == 1, str(len(result.skipped)))
+    check("跳过项标注重复", result.skipped[0]["matches"][0]["kind"] == "duplicate")
+    check("新规则正常入库", len(result) == 1, str(len(result)))
+
+    # 同批次内彻底相同的两条 → 第二条按原逻辑跳过，不重复入库
+    batch = "付款节点必须逐期列出比例与触发条件。\n\n付款节点必须逐期列出比例与触发条件。"
+    result2 = rules.import_text(batch, "general", [], {"type": "manual"})
+    check("同批次重复只入一条", len(result2) == 1, str(len(result2)))
+
+
+def test_all_duplicate_no_error() -> None:
+    """high 修复：重新导入一批全是重复的规则，不应抛 400，且要带回跳过明细。"""
+    dup_text = "全部重复测试规则：本合同签署地约定为深圳市南山区人民法院管辖。"
+    rules.create({"content": dup_text, "status": "active"})
+
+    try:
+        result = rules.import_text(dup_text, "general", [], {"type": "manual"})
+        check("全部重复不报错", True)
+        check("全部重复时入库数为0", len(result) == 0, str(len(result)))
+        check("全部重复时跳过明细保留", len(result.skipped) == 1, str(len(result.skipped)))
+    except Exception as exc:  # noqa: BLE001
+        check("全部重复不报错", False, f"{type(exc).__name__}: {exc}")
+
+
+def test_noop_update_no_version() -> None:
+    """medium 修复：无实质变更的保存不应刷版本号、不应留快照。"""
+    rule = rules.create({"content": "无变更测试规则：违约金按日万分之五计算。", "status": "active"})
+    rid = rule["id"]
+    before = rule_history.current_version(rid)
+
+    rules.update(rid, {"content": "无变更测试规则：违约金按日万分之五计算。"})
+    check("无实质变更版本不变", rule_history.current_version(rid) == before)
+    check("无实质变更不留快照", len(rule_history.list_versions(rid)) == 0)
+
+
+def test_conflict_detect() -> None:
+    base = "合同金额必须逐字照抄原文，保留币种和大小写写法，不得换算或取整。"
+    # 改动少量词 → 落在 0.6~0.9 区间，判疑似冲突
+    near = "合同金额必须逐字照抄原文，保留币种和大小写写法，不得进行换算。"
+    hits = rule_history.find_conflicts(near, [{"id": "x", "title": "金额", "content": base}])
+    check("高度相似判疑似冲突", len(hits) == 1 and hits[0]["kind"] == "conflict", str(hits))
+
+    unrelated = "争议解决条款写明仲裁机构。"
+    none = rule_history.find_conflicts(unrelated, [{"id": "x", "title": "金额", "content": base}])
+    check("无关文本不报冲突", len(none) == 0, str(none))
+
+
+def test_version_max_and_unique() -> None:
+    """review 修复：版本号用 MAX+1（不复用旧号），且 (rule_id, version) 有唯一约束。"""
+    import sqlite3
+    from app import store as _store
+
+    rule = rules.create({"content": "版本号唯一约束测试规则：本条用于校验并发撞号兜底。", "status": "active"})
+    rid = rule["id"]
+
+    # 人为制造版本空洞：直接写一条 version=9 的快照，此时历史只有 1 条
+    with _store.db() as connection:
+        connection.execute(
+            "INSERT INTO rule_versions (id, rule_id, version, snapshot_json, changed_at, change_note)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (_store.new_id("rv"), rid, 9, _store._dump(rule), _store.now(), "人为插入高版本"),
+        )
+    check("版本空洞时取MAX而非COUNT", rule_history.current_version(rid) == 10,
+          str(rule_history.current_version(rid)))
+
+    # 重复 (rule_id, version) 应被唯一约束拒绝
+    dup_ok = False
+    try:
+        with _store.db() as connection:
+            connection.execute(
+                "INSERT INTO rule_versions (id, rule_id, version, snapshot_json, changed_at, change_note)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (_store.new_id("rv"), rid, 9, _store._dump(rule), _store.now(), "重复版本号"),
+            )
+    except sqlite3.IntegrityError:
+        dup_ok = True
+    check("重复版本号被唯一约束拒绝", dup_ok)
+
+    # 正常记录版本应接着 MAX 走
+    rules.update(rid, {"priority": 77})
+    check("新版本号=MAX+1", rule_history.current_version(rid) == 11,
+          str(rule_history.current_version(rid)))
+
+
+def cleanup() -> None:
+    try:
+        os.unlink(_tmp.name)
+    except OSError:
+        pass
+
+
+if __name__ == "__main__":
+    test_history_on_update()
+    test_import_dedup()
+    test_all_duplicate_no_error()
+    test_noop_update_no_version()
+    test_conflict_detect()
+    test_version_max_and_unique()
+    cleanup()
+    if failures:
+        print(f"FAILED: {len(failures)} 项 - {', '.join(failures)}")
+        sys.exit(1)
+    print("ALL PASS")
