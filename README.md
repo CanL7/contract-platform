@@ -28,6 +28,7 @@ contract-platform/
 │   ├── rules.py         规则库与 BM25 检索
 │   ├── extraction.py    提示词、结构化抽取、证据回查、合并校验
 │   ├── pipeline.py       抽取编排
+│   ├── queue.py          批量抽取队列
 │   ├── llm.py            模型客户端
 │   ├── fields.py         12 个字段定义
 │   └── main.py           启动入口
@@ -57,7 +58,7 @@ py -3.14 -m venv .venv
 
 顶部刊头 + 左侧卷宗登记簿 + 右侧校样页，主从结构：
 
-- 卷宗：文档列表、抽取状态、字段与原文对照、边注（回查结果 / 告警 / 规则）、人工复核
+- 卷宗：文档列表、批量任务队列与进度、抽取状态、字段与原文对照、边注（回查结果 / 告警 / 规则）、人工复核
 - 规则：表格式规则清单、批量导入、命中测试
 - 设置：渠道 Key、模型可用性
 
@@ -73,9 +74,17 @@ py -3.14 -m venv .venv
 ## 抽取链路
 
 ```
-上传 → 解析 → 分块(1800 字/块，重叠 150) → 规则检索(BM25)
+上传 → 解析 → 入队 → 后台并发领取 → 分块(1800 字/块，重叠 150) → 规则检索(BM25)
      → 逐块 function calling 抽取 → 证据回查 → 合并打分 → 交叉校验 → 落库
 ```
+
+### 批量任务队列
+
+- 单次最多上传 100 份；超限接口返回 400
+- 队列状态：`queued`（排队）/ `running`（处理中）/ `succeeded`（成功）/ `failed`（失败）/ `cancelled`（已取消）
+- 失败任务可在队列面板单独重试，排队中任务可取消
+- 并发上限由 `config.json` 的 `queueConcurrency` 控制，默认 2；`queuePollSeconds` 控制前端轮询间隔，默认 1 秒
+- 任务持久化在 SQLite（`jobs` 表）；服务重启后未完成任务会自动重新排队
 
 字段（12 个）：合同名称、甲方、乙方、标的与内容、合同金额、付款方式、履行期限、违约责任、解除条件、争议解决、生效条件、签署日期。
 
@@ -95,7 +104,12 @@ py -3.14 -m venv .venv
 | POST | `/api/settings/provider` | 保存渠道 Key |
 | GET/POST | `/api/documents` | 列表 / 上传 |
 | GET/DELETE | `/api/documents/{id}` | 详情 / 删除 |
-| POST | `/api/documents/{id}/extract` | 抽取（可指定 model） |
+| POST | `/api/documents/{id}/extract` | 202 入队抽取任务（可指定 model），返回 `job` |
+| POST | `/api/jobs` | 批量入队（最多 100 份），返回 `jobs` |
+| GET | `/api/jobs` | 任务列表与并发上限 |
+| GET | `/api/jobs/{id}` | 单个任务详情 |
+| POST | `/api/jobs/{id}/retry` | 重试失败任务 |
+| POST | `/api/jobs/{id}/cancel` | 取消排队中任务 |
 | GET | `/api/extractions/{id}` | 抽取结果与复核记录 |
 | POST | `/api/extractions/{id}/review` | 人工复核 |
 | GET | `/api/extractions/{id}/export?format=xlsx\|json` | 导出 |
@@ -110,7 +124,7 @@ py -3.14 -m venv .venv
 .venv/Scripts/python tests/test_core.py
 ```
 
-覆盖规则 CRUD/检索、PDF/DOCX/TXT 解析、扫描件报错、分块、证据回查、合并校验、上传与接口。
+覆盖规则 CRUD/检索、PDF/DOCX/TXT 解析、扫描件报错、分块、证据回查、合并校验、上传与接口，以及批量队列的入队、成功、失败重试、取消与启动恢复。
 
 ## 限制
 
@@ -118,3 +132,4 @@ py -3.14 -m venv .venv
 - 单文件 20MB、PDF 300 页、分块上限 40 块
 - DOCX 没有页码概念，证据统一标记第 1 页
 - 单机单用户，没有登录与权限体系
+- 批量入队一次最多 100 份；队列并发默认 2，避免模型接口限流
