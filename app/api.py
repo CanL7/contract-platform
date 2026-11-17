@@ -16,6 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 
 from . import queue
+from . import rule_history
 from . import rules as rule_engine
 from . import store
 from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
@@ -294,7 +295,11 @@ async def export_extraction(extraction_id: str, format: str = "xlsx"):
 
 @app.get("/api/rules")
 async def list_rules(scope: str | None = None, status: str | None = None):
-    return {"rules": store.list_rules(scope=scope, status=status)}
+    rules = store.list_rules(scope=scope, status=status)
+    versions = rule_history.current_versions([rule["id"] for rule in rules])
+    for rule in rules:
+        rule["version"] = versions.get(rule["id"], 1)
+    return {"rules": rules}
 
 
 @app.post("/api/rules")
@@ -315,6 +320,13 @@ async def delete_rule(rule_id: str):
     return {"ok": True}
 
 
+@app.get("/api/rules/{rule_id}/versions")
+async def list_rule_versions(rule_id: str):
+    if not store.get_rule(rule_id):
+        raise PlatformError(404, "rule_not_found", "规则不存在")
+    return {"versions": rule_history.list_versions(rule_id)}
+
+
 @app.post("/api/rules/import")
 async def import_rules(request: Request):
     body = await read_json(request)
@@ -325,7 +337,13 @@ async def import_rules(request: Request):
         text, str(body.get("scope") or "general"), body.get("fields") or [],
         body.get("source") or {"type": "manual"},
     )
-    return {"ok": True, "count": len(created), "rules": created}
+    return {
+        "ok": True,
+        "count": len(created),
+        "rules": created,
+        "skipped": created.skipped,
+        "conflicts": created.conflicts,
+    }
 
 
 @app.post("/api/rules/search")

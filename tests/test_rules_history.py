@@ -19,7 +19,10 @@ _tmp = tempfile.NamedTemporaryFile(prefix="rules_history_", suffix=".db", delete
 _tmp.close()
 os.environ["PLATFORM_DB"] = _tmp.name
 
+from fastapi.testclient import TestClient  # noqa: E402
+
 from app import rule_history, rules, store  # noqa: E402
+from app.api import app  # noqa: E402
 
 failures: list[str] = []
 
@@ -149,6 +152,43 @@ def test_version_max_and_unique() -> None:
           str(rule_history.current_version(rid)))
 
 
+def test_stage2_api() -> None:
+    """第二阶段：列表版本、历史接口、导入结果提示。"""
+    with TestClient(app) as client:
+        created = client.post("/api/rules", json={
+            "content": "接口版本测试规则：付款节点必须逐期列出比例与触发条件。",
+            "status": "active", "priority": 50,
+        }).json()["rule"]
+        rid = created["id"]
+
+        listed = client.get("/api/rules").json()["rules"]
+        check("列表返回版本号", any(r["id"] == rid and r["version"] == 1 for r in listed), str(listed[:1]))
+
+        client.put(f"/api/rules/{rid}", json={"priority": 77})
+        listed = client.get("/api/rules").json()["rules"]
+        check("更新后列表版本=2", any(r["id"] == rid and r["version"] == 2 for r in listed))
+
+        versions = client.get(f"/api/rules/{rid}/versions").json()["versions"]
+        check("历史接口返回快照", len(versions) == 1
+              and versions[0]["snapshot"]["priority"] == 50
+              and "priority" in versions[0]["changeNote"], str(versions))
+        check("历史接口不存在规则404", client.get("/api/rules/rule-not-exists/versions").status_code == 404)
+
+        dup_text = "接口去重测试规则：合同签署日期必须写明完整年月日。"
+        client.post("/api/rules", json={"content": dup_text, "status": "active"})
+        imported = client.post("/api/rules/import", json={"text": dup_text}).json()
+        check("导入接口返回跳过明细", imported["count"] == 0
+              and len(imported["skipped"]) == 1
+              and len(imported["conflicts"]) == 0, str(imported))
+
+        base_text = "合同金额必须逐字照抄原文，保留币种和大小写写法，不得换算或取整。"
+        client.post("/api/rules", json={"content": base_text, "status": "active"})
+        similar = "合同金额必须逐字照抄原文，保留币种和大小写写法"
+        imported2 = client.post("/api/rules/import", json={"text": similar}).json()
+        check("导入接口返回冲突明细", imported2["count"] == 1
+              and len(imported2["conflicts"]) == 1, str(imported2))
+
+
 def cleanup() -> None:
     try:
         os.unlink(_tmp.name)
@@ -163,6 +203,7 @@ if __name__ == "__main__":
     test_noop_update_no_version()
     test_conflict_detect()
     test_version_max_and_unique()
+    test_stage2_api()
     cleanup()
     if failures:
         print(f"FAILED: {len(failures)} 项 - {', '.join(failures)}")
