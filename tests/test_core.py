@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -18,7 +19,7 @@ os.environ["PLATFORM_DB"] = str(TEST_DB)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import rules, store  # noqa: E402
+from app import queue, rules, store  # noqa: E402
 from app.api import app  # noqa: E402
 from app.chunking import split_pages  # noqa: E402
 from app.errors import PlatformError  # noqa: E402
@@ -119,6 +120,7 @@ def test_api() -> None:
     with TestClient(app) as client:
         health = client.get("/api/health").json()
         check("健康检查", health.get("ok") is True and len(health["fields"]) == 12)
+        check("队列并发配置", int(health.get("queueConcurrency", 0)) >= 1)
 
         with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
             response = client.post("/api/documents", files={"file": ("purchase_sample.txt", handle, "text/plain")})
@@ -138,12 +140,98 @@ def test_api() -> None:
         client.delete(f"/api/documents/{document_id}")
 
 
+def test_jobs() -> None:
+    calls: list[str] = []
+
+    def fake_extract(document_id: str, model: str | None, scope: str = "general") -> dict:
+        calls.append(document_id)
+        if len(calls) == 2:
+            raise RuntimeError("临时故障")
+        return {"id": f"ext-{len(calls)}"}
+
+    with patch("app.api.queue.start"), patch("app.api.queue.stop"), \
+            patch("app.queue.extract_document", side_effect=fake_extract):
+        with TestClient(app) as client:
+            document_ids = []
+            for name in ("purchase_sample.txt", "service_contract_long.txt", "purchase_sample.txt"):
+                with (SAMPLES / name).open("rb") as handle:
+                    response = client.post(
+                        "/api/documents", files={"file": (name, handle, "text/plain")}
+                    )
+                document_ids.append(response.json()["document"]["id"])
+
+            created = client.post(
+                "/api/jobs", json={"documentIds": document_ids, "model": "deepseek-flash"}
+            ).json()
+            check("批量入队", len(created["jobs"]) == 3
+                  and all(job["status"] == "queued" for job in created["jobs"]))
+            check("文档名一致", created["jobs"][0]["documentName"] == "purchase_sample.txt")
+            check("任务列表", len(client.get("/api/jobs").json()["jobs"]) == 3)
+            too_many = client.post(
+                "/api/jobs", json={"documentIds": [document_ids[0]] * 101}
+            )
+            check("超限返回400", too_many.status_code == 400)
+
+            first_id = created["jobs"][0]["id"]
+            failed_id = created["jobs"][1]["id"]
+            cancelled_id = created["jobs"][2]["id"]
+
+            cancelled = client.post(f"/api/jobs/{cancelled_id}/cancel")
+            check("取消排队任务", cancelled.status_code == 200
+                  and cancelled.json()["job"]["status"] == "cancelled")
+
+            for _ in range(5):
+                if queue.drain_once() == 0:
+                    break
+            jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
+            check("成功任务", jobs[first_id]["status"] == "succeeded")
+            check("失败记录原因", jobs[failed_id]["status"] == "failed"
+                  and "临时故障" in jobs[failed_id]["error"])
+            check("已取消不执行", jobs[cancelled_id]["status"] == "cancelled")
+
+            retried = client.post(f"/api/jobs/{failed_id}/retry")
+            check("失败任务重试", retried.status_code == 200
+                  and retried.json()["job"]["status"] == "queued")
+            queue.drain_once()
+            jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
+            check("重试后成功", jobs[failed_id]["status"] == "succeeded")
+
+            with store.db() as connection:
+                connection.execute("UPDATE jobs SET status = 'running' WHERE id = ?", (first_id,))
+            check("恢复遗留任务", queue.recover() >= 1)
+            jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
+            check("重启状态不丢", jobs[first_id]["status"] == "queued")
+            check("恢复清旧结果", jobs[first_id]["extractionId"] is None)
+            client.post(f"/api/jobs/{first_id}/cancel")
+
+            with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
+                extra = client.post(
+                    "/api/documents", files={"file": ("purchase_sample.txt", handle, "text/plain")}
+                ).json()
+            extra_job = client.post(
+                "/api/jobs", json={"documentIds": [extra["document"]["id"]]}
+            ).json()["jobs"][0]
+            original_finish = store.finish_job
+
+            def flaky_finish(job_id, status, extraction_id=None, error=None):
+                if status == "succeeded":
+                    raise RuntimeError("写库故障")
+                return original_finish(job_id, status, extraction_id, error)
+
+            with patch("app.store.finish_job", side_effect=flaky_finish):
+                queue.drain_once()
+            jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
+            check("写库失败可重试", jobs[extra_job["id"]]["status"] == "failed"
+                  and "写库故障" in jobs[extra_job["id"]]["error"])
+
+
 def main() -> int:
     try:
         test_rules()
         test_parsers()
         test_evidence_and_merge()
         test_api()
+        test_jobs()
     finally:
         TEST_DB.unlink(missing_ok=True)
     print("\n" + ("ALL PASS" if not failures else "FAILED: " + ", ".join(failures)))

@@ -37,5 +37,7 @@
   "maxChunks": 40,
   "concurrency": 3,
   "rulesPerChunk": 8,
-  "maxTokens": 1600
+  "maxTokens": 1600,
+  "queueConcurrency": 2,
+  "queuePollSeconds": 1
 }

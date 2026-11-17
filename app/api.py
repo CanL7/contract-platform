@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import uuid
@@ -16,6 +15,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 
+from . import queue
 from . import rules as rule_engine
 from . import store
 from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
@@ -23,14 +23,18 @@ from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
 from .errors import PlatformError
 from .fields import FIELD_HINTS, FIELD_LABELS
 from .parsers import parse_document
-from .pipeline import extract_document
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     store.init_db()
     rule_engine.seed_defaults()
-    yield
+    queue.recover()
+    queue.start()
+    try:
+        yield
+    finally:
+        queue.stop()
 
 
 app = FastAPI(title="合同抽取平台", lifespan=lifespan)
@@ -69,6 +73,8 @@ async def health():
         "defaultModel": CONFIG["defaultModel"],
         "fallbackModel": CONFIG.get("fallbackModel"),
         "fields": [{"key": key, "label": label, "hint": FIELD_HINTS[key]} for key, label in FIELD_LABELS.items()],
+        "queueConcurrency": queue.concurrency(),
+        "queuePollSeconds": CONFIG.get("queuePollSeconds", 1),
     }
 
 
@@ -150,10 +156,59 @@ async def delete_document(document_id: str):
 @app.post("/api/documents/{document_id}/extract")
 async def run_extraction(request: Request, document_id: str):
     body = await read_json(request)
-    extraction = await asyncio.to_thread(
-        extract_document, document_id, body.get("model"), str(body.get("scope") or "general")
-    )
-    return {"ok": True, "extraction": extraction}
+    if not store.get_document(document_id):
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    jobs = queue.enqueue([document_id], body.get("model"), str(body.get("scope") or "general"))
+    return JSONResponse(status_code=202, content={"ok": True, "job": jobs[0]})
+
+
+@app.post("/api/jobs")
+async def create_jobs(request: Request):
+    body = await read_json(request)
+    ids = body.get("documentIds")
+    if not isinstance(ids, list) or not ids:
+        raise PlatformError(400, "invalid_document_ids", "documentIds 必须是非空数组")
+    document_ids = [str(item) for item in ids]
+    if len(document_ids) > store.MAX_JOBS_PER_BATCH:
+        raise PlatformError(
+            400, "too_many_documents",
+            f"一次最多入队 {store.MAX_JOBS_PER_BATCH} 份，当前 {len(document_ids)} 份",
+        )
+    names = store.document_names(document_ids)
+    missing = [document_id for document_id in document_ids if document_id not in names]
+    if missing:
+        raise PlatformError(404, "document_not_found", f"文档不存在：{missing[0]}")
+    jobs = queue.enqueue(document_ids, body.get("model"), str(body.get("scope") or "general"))
+    return JSONResponse(status_code=202, content={"ok": True, "jobs": jobs})
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    return {"jobs": queue.list_jobs(), "concurrency": queue.concurrency()}
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = queue.get_job(job_id)
+    if not job:
+        raise PlatformError(404, "job_not_found", "任务不存在")
+    return {"job": job}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+async def retry_job(job_id: str):
+    job = queue.retry_job(job_id)
+    if not job:
+        raise PlatformError(409, "job_not_retryable", "只有失败的任务可以重试")
+    return {"ok": True, "job": job}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    job = queue.cancel_job(job_id)
+    if not job:
+        raise PlatformError(409, "job_not_cancellable", "只有未开始的任务可以取消")
+    return {"ok": True, "job": job}
 
 
 @app.get("/api/extractions/{extraction_id}")
