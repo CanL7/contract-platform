@@ -112,6 +112,43 @@ def test_conflict_detect() -> None:
     check("无关文本不报冲突", len(none) == 0, str(none))
 
 
+def test_version_max_and_unique() -> None:
+    """review 修复：版本号用 MAX+1（不复用旧号），且 (rule_id, version) 有唯一约束。"""
+    import sqlite3
+    from app import store as _store
+
+    rule = rules.create({"content": "版本号唯一约束测试规则：本条用于校验并发撞号兜底。", "status": "active"})
+    rid = rule["id"]
+
+    # 人为制造版本空洞：直接写一条 version=9 的快照，此时历史只有 1 条
+    with _store.db() as connection:
+        connection.execute(
+            "INSERT INTO rule_versions (id, rule_id, version, snapshot_json, changed_at, change_note)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (_store.new_id("rv"), rid, 9, _store._dump(rule), _store.now(), "人为插入高版本"),
+        )
+    check("版本空洞时取MAX而非COUNT", rule_history.current_version(rid) == 10,
+          str(rule_history.current_version(rid)))
+
+    # 重复 (rule_id, version) 应被唯一约束拒绝
+    dup_ok = False
+    try:
+        with _store.db() as connection:
+            connection.execute(
+                "INSERT INTO rule_versions (id, rule_id, version, snapshot_json, changed_at, change_note)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (_store.new_id("rv"), rid, 9, _store._dump(rule), _store.now(), "重复版本号"),
+            )
+    except sqlite3.IntegrityError:
+        dup_ok = True
+    check("重复版本号被唯一约束拒绝", dup_ok)
+
+    # 正常记录版本应接着 MAX 走
+    rules.update(rid, {"priority": 77})
+    check("新版本号=MAX+1", rule_history.current_version(rid) == 11,
+          str(rule_history.current_version(rid)))
+
+
 def cleanup() -> None:
     try:
         os.unlink(_tmp.name)
@@ -125,6 +162,7 @@ if __name__ == "__main__":
     test_all_duplicate_no_error()
     test_noop_update_no_version()
     test_conflict_detect()
+    test_version_max_and_unique()
     cleanup()
     if failures:
         print(f"FAILED: {len(failures)} 项 - {', '.join(failures)}")

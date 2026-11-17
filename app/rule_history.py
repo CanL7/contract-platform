@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS rule_versions (
     version INTEGER NOT NULL,
     snapshot_json TEXT NOT NULL,
     changed_at TEXT NOT NULL,
-    change_note TEXT
+    change_note TEXT,
+    UNIQUE(rule_id, version)
 );
 CREATE INDEX IF NOT EXISTS idx_rule_versions_rule ON rule_versions(rule_id);
 """
@@ -37,10 +38,12 @@ def init_history_table() -> None:
 
 
 def _next_version(connection: Any, rule_id: str) -> int:
+    # 用 MAX+1 而非 COUNT+1：即使历史被删过导致版本不连续，也不会复用旧版本号；
+    # 配合表上的 UNIQUE(rule_id, version)，并发写入撞号时由数据库兜底报错。
     row = connection.execute(
-        "SELECT COUNT(*) AS n FROM rule_versions WHERE rule_id = ?", (rule_id,)
+        "SELECT COALESCE(MAX(version), 0) + 1 AS n FROM rule_versions WHERE rule_id = ?", (rule_id,)
     ).fetchone()
-    return int(row["n"]) + 1
+    return int(row["n"])
 
 
 def record_version(rule_id: str, snapshot: dict[str, Any], change_note: str = "") -> dict[str, Any]:
@@ -89,13 +92,13 @@ def list_versions(rule_id: str) -> list[dict[str, Any]]:
 
 
 def current_version(rule_id: str) -> int:
-    """返回规则当前版本号：无历史时为 1，否则等于历史条数 + 1。"""
+    """返回规则当前版本号：无历史时为 1，否则等于最大历史版本号 + 1。"""
     init_history_table()
     with store.db() as connection:
         row = connection.execute(
-            "SELECT COUNT(*) AS n FROM rule_versions WHERE rule_id = ?", (rule_id,)
+            "SELECT COALESCE(MAX(version), 0) + 1 AS n FROM rule_versions WHERE rule_id = ?", (rule_id,)
         ).fetchone()
-    return int(row["n"]) + 1
+    return int(row["n"])
 
 
 def _similarity(left: str, right: str) -> float:
