@@ -356,3 +356,7 @@ async def search_rules(request: Request):
 
 
 app.mount("/", StaticFiles(directory=str(BASE / "web"), html=True), name="web")
+
+
+def _ocr_smoke_marker() -> str:
+    return "ocr-smoke"
