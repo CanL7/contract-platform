@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261117" />
+<link rel="stylesheet" href="/styles.css?v=20261118" />
 </head>
 <body>
 <header class="masthead">
@@ -152,6 +152,27 @@
   </div>
 </div>
 
-<script src="/app.js?v=20261117"></script>
+<div id="compareModal" class="modal" hidden>
+  <div class="modal-card compare-modal">
+    <div class="modal-head">
+      <h2>对比版本</h2>
+      <button class="icon-btn" id="compareClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="compare-controls">
+        <label>版本 A
+          <select id="compareA"></select>
+        </label>
+        <label>版本 B
+          <select id="compareB"></select>
+        </label>
+        <span id="compareSummary" class="muted"></span>
+      </div>
+      <div id="compareTable" class="compare-table"></div>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=20261118"></script>
 </body>
 </html>

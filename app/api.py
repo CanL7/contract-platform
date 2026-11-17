@@ -140,7 +140,14 @@ async def document_detail(document_id: str):
         raise PlatformError(404, "document_not_found", "文档不存在")
     document.pop("storedPath", None)
     runs = store.list_extractions(document_id)
-    return {"document": document, "extractions": [{key: value for key, value in run.items()} for run in runs]}
+    total = len(runs)
+    extractions = []
+    for index, run in enumerate(runs):
+        item = {key: value for key, value in run.items()}
+        item["version"] = total - index  # V1 最早 ... V{total} 最新
+        item["latest"] = index == 0
+        extractions.append(item)
+    return {"document": document, "extractions": extractions}
 
 
 @app.delete("/api/documents/{document_id}")

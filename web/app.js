@@ -13,6 +13,8 @@ const state = {
   selectedId: null,
   currentDoc: null,
   extraction: null,
+  extractions: [],
+  viewingExtractionId: null,
   editingRule: null
 };
 
@@ -118,12 +120,15 @@ function bindGlobal() {
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
+  $('#compareClose').addEventListener('click', closeCompare);
+  $('#compareA').addEventListener('change', renderCompare);
+  $('#compareB').addEventListener('change', renderCompare);
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeModal();
+    if (event.key === 'Escape') { closeModal(); closeCompare(); }
   });
 }
 
@@ -199,7 +204,13 @@ async function openDocument(documentId) {
   try {
     const data = await api(`/api/documents/${documentId}`);
     selectRow(documentId);
-    renderDetail(data.document, data.extractions?.[0] || null);
+    if (state.currentDoc && state.currentDoc.id !== documentId) {
+      state.viewingExtractionId = null;
+    }
+    state.extractions = data.extractions || [];
+    const extraction = state.extractions.find((item) => item.id === state.viewingExtractionId)
+      || state.extractions[0] || null;
+    renderDetail(data.document, extraction);
   } catch (error) {
     toast(error.message, 'err');
   }
@@ -400,6 +411,7 @@ function renderDetail(doc, extraction) {
     return;
   }
 
+  const versionStrip = renderVersionStrip(extraction);
   const fields = extraction.fields || {};
   const rows = state.fields.map((field, index) => {
     const item = fields[field.key];
@@ -456,6 +468,7 @@ function renderDetail(doc, extraction) {
     </label>`).join('');
 
   pane.innerHTML = `${head}
+    ${versionStrip}
     <div class="result-layout">
       <div>
         <div class="section-label">字段与原文</div>
@@ -483,6 +496,86 @@ function renderDetail(doc, extraction) {
   $('#exportJson').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=json`; });
   $('#resetReview').addEventListener('click', () => renderDetail(doc, extraction));
   $('#saveReview').addEventListener('click', saveReview);
+  pane.querySelectorAll('.version-chip').forEach((chip) => {
+    chip.addEventListener('click', () => openVersion(chip.dataset.versionId));
+  });
+  const compareBtn = $('#compareBtn');
+  if (compareBtn) compareBtn.addEventListener('click', openCompare);
+}
+
+/* ---------- 抽取版本历史 ---------- */
+
+function renderVersionStrip(activeExtraction) {
+  const versions = state.extractions || [];
+  if (versions.length < 2) return '';
+  const chips = versions.map((ext) => {
+    const active = ext.id === activeExtraction.id ? 'active' : '';
+    const tag = ext.latest ? '最新' : '';
+    return `<button class="version-chip ${active}" data-version-id="${esc(ext.id)}" type="button">
+      V${ext.version}${tag ? ` · ${tag}` : ''}
+      <span class="v-meta">${fmtDate(ext.createdAt)} · ${esc(ext.modelUsed)}</span>
+    </button>`;
+  }).join('');
+  return `<div class="version-strip">
+    <span class="version-label">抽取历史</span>
+    <div class="version-list">${chips}</div>
+    <button class="button small" id="compareBtn" type="button">对比版本</button>
+  </div>`;
+}
+
+function openVersion(versionId) {
+  const ext = state.extractions.find((item) => item.id === versionId);
+  if (!ext) return;
+  state.viewingExtractionId = versionId;
+  renderDetail(state.currentDoc, ext);
+}
+
+function openCompare() {
+  const versions = state.extractions || [];
+  if (versions.length < 2) return;
+  const fill = (select) => {
+    select.innerHTML = versions.map((ext) =>
+      `<option value="${esc(ext.id)}">V${ext.version} · ${fmtDate(ext.createdAt)} · ${esc(ext.modelUsed)}</option>`
+    ).join('');
+  };
+  fill($('#compareA'));
+  fill($('#compareB'));
+  $('#compareA').value = versions[0].id;
+  $('#compareB').value = versions[1] ? versions[1].id : versions[0].id;
+  renderCompare();
+  $('#compareModal').hidden = false;
+}
+
+function renderCompare() {
+  const a = state.extractions.find((item) => item.id === $('#compareA').value);
+  const b = state.extractions.find((item) => item.id === $('#compareB').value);
+  if (!a || !b) return;
+  let changed = 0;
+  const rows = state.fields.map((field) => {
+    const fa = a.fields?.[field.key];
+    const fb = b.fields?.[field.key];
+    const av = fa?.value ?? '';
+    const bv = fb?.value ?? '';
+    const ap = fa?.page ?? '';
+    const bp = fb?.page ?? '';
+    const isDiff = av !== bv || ap !== bp;
+    if (isDiff) changed += 1;
+    const cell = (value, page) =>
+      `${esc(value)}${page ? `<span class="pagemark">第 ${page} 页</span>` : ''}`;
+    return `<div class="compare-row ${isDiff ? 'diff' : ''}">
+      <span class="c-field">${esc(field.label)}${isDiff ? ' <i>变更</i>' : ''}</span>
+      <span class="c-val">${cell(av, ap)}</span>
+      <span class="c-val">${cell(bv, bp)}</span>
+    </div>`;
+  }).join('');
+  $('#compareSummary').textContent = `共 ${changed} 个字段有差异`;
+  $('#compareTable').innerHTML = `
+    <div class="compare-row compare-head"><span>字段</span><span>A</span><span>B</span></div>
+    ${rows}`;
+}
+
+function closeCompare() {
+  $('#compareModal').hidden = true;
 }
 
 async function rerunExtraction(documentId) {
@@ -520,6 +613,9 @@ async function saveReview() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ corrections, note: $('#reviewNote')?.value.trim() || '' })
     });
+    state.extractions = state.extractions.map((item) =>
+      item.id === result.extraction.id ? { ...item, ...result.extraction } : item
+    );
     renderDetail(state.currentDoc, result.extraction);
     toast(`已保存 ${Object.keys(corrections).length} 项修改`);
   } catch (error) {

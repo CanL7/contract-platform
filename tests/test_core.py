@@ -140,6 +140,29 @@ def test_api() -> None:
         client.delete(f"/api/documents/{document_id}")
 
 
+def test_extraction_history() -> None:
+    with TestClient(app) as client:
+        with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
+            response = client.post("/api/documents", files={"file": ("purchase_sample.txt", handle, "text/plain")})
+        document_id = response.json()["document"]["id"]
+
+        base = {"documentId": document_id, "modelRequested": "deepseek-flash", "modelUsed": "deepseek-flash",
+                "provider": "deepseek", "missing": [], "warnings": [], "rejected": [],
+                "stats": {"hits": 1, "verified": 1}, "rules": [], "latencyMs": 100}
+        store.create_extraction({**base, "fields": {
+            "contract_title": {"label": "合同名称", "value": "第一版", "quote": "q", "page": 1, "verified": True}}})
+        store.create_extraction({**base, "fields": {
+            "contract_title": {"label": "合同名称", "value": "第二版", "quote": "q", "page": 1, "verified": True}}})
+
+        runs = client.get(f"/api/documents/{document_id}").json()["extractions"]
+        check("版本全部保留", len(runs) == 2, str(len(runs)))
+        check("最新版本在前", runs[0]["fields"]["contract_title"]["value"] == "第二版")
+        check("版本号递增", runs[0]["version"] == 2 and runs[1]["version"] == 1,
+              f"{runs[0].get('version')}/{runs[1].get('version')}")
+        check("标记最新", runs[0]["latest"] is True and runs[1]["latest"] is False)
+        client.delete(f"/api/documents/{document_id}")
+
+
 def test_jobs() -> None:
     calls: list[str] = []
 
@@ -231,6 +254,7 @@ def main() -> int:
         test_parsers()
         test_evidence_and_merge()
         test_api()
+        test_extraction_history()
         test_jobs()
     finally:
         TEST_DB.unlink(missing_ok=True)
