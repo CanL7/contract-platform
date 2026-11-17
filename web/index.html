@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261117" />
+<link rel="stylesheet" href="/styles.css?v=20261117b" />
 </head>
 <body>
 <header class="masthead">
@@ -152,6 +152,21 @@
   </div>
 </div>
 
-<script src="/app.js?v=20261117"></script>
+<div id="historyModal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="historyTitle">规则历史</h2>
+      <button class="icon-btn" id="historyClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="historyList" class="history-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="button ghost" id="historyCancel" type="button">关闭</button>
+    </div>
+  </div>
+</div>
+
+<script src="/app.js?v=20261117b"></script>
 </body>
 </html>

@@ -93,12 +93,27 @@ def list_versions(rule_id: str) -> list[dict[str, Any]]:
 
 def current_version(rule_id: str) -> int:
     """返回规则当前版本号：无历史时为 1，否则等于最大历史版本号 + 1。"""
+    return current_versions([rule_id]).get(rule_id, 1)
+
+
+def current_versions(rule_ids: list[str]) -> dict[str, int]:
+    """批量返回规则当前版本号，避免列表接口逐条开库。
+
+    与写入端 _next_version 一致用 MAX+1；版本可能不连续（历史被删过），
+    不能用 COUNT 计算，否则显示的版本号会与下一版实际写入值冲突。
+    """
     init_history_table()
+    if not rule_ids:
+        return {}
+    placeholders = ",".join("?" for _ in rule_ids)
     with store.db() as connection:
-        row = connection.execute(
-            "SELECT COALESCE(MAX(version), 0) + 1 AS n FROM rule_versions WHERE rule_id = ?", (rule_id,)
-        ).fetchone()
-    return int(row["n"])
+        rows = connection.execute(
+            f"SELECT rule_id, COALESCE(MAX(version), 0) + 1 AS n FROM rule_versions"
+            f" WHERE rule_id IN ({placeholders}) GROUP BY rule_id",
+            rule_ids,
+        ).fetchall()
+    counts = {row["rule_id"]: int(row["n"]) for row in rows}
+    return {rule_id: counts.get(rule_id, 1) for rule_id in rule_ids}
 
 
 def _similarity(left: str, right: str) -> float:

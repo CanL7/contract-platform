@@ -118,12 +118,14 @@ function bindGlobal() {
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
+  $('#historyClose').addEventListener('click', closeHistoryModal);
+  $('#historyCancel').addEventListener('click', closeHistoryModal);
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') closeModal();
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); }
   });
 }
 
@@ -552,7 +554,7 @@ function renderRules() {
   list.innerHTML = state.rules.map((rule) => `
     <div class="rule-row">
       <div>
-        <div class="title">${esc(rule.title)}</div>
+        <div class="title">${esc(rule.title)} <span class="version">v${esc(rule.version || 1)}</span></div>
         <div class="content">${esc(rule.content)}</div>
         <div class="tags">
           <span>${esc(rule.scope || 'general')}</span>
@@ -564,6 +566,7 @@ function renderRules() {
       <div class="priority">${rule.priority}</div>
       <div class="rule-actions">
         <button data-act="toggle" data-id="${esc(rule.id)}" type="button">${rule.status === 'active' ? '停用' : '启用'}</button>
+        <button data-act="history" data-id="${esc(rule.id)}" type="button">历史</button>
         <button data-act="edit" data-id="${esc(rule.id)}" type="button">编辑</button>
         <button data-act="delete" data-id="${esc(rule.id)}" type="button">删除</button>
       </div>
@@ -574,6 +577,7 @@ function renderRules() {
       const rule = state.rules.find((item) => item.id === button.dataset.id);
       if (!rule) return;
       if (button.dataset.act === 'edit') openRuleModal(rule);
+      if (button.dataset.act === 'history') openHistoryModal(rule);
       if (button.dataset.act === 'delete') deleteRule(rule.id);
       if (button.dataset.act === 'toggle') toggleRule(rule);
     });
@@ -621,6 +625,45 @@ function openRuleModal(rule) {
 function closeModal() {
   $('#modal').hidden = true;
   state.editingRule = null;
+}
+
+async function openHistoryModal(rule) {
+  $('#historyTitle').textContent = `规则历史 · ${rule.title}`;
+  const list = $('#historyList');
+  list.innerHTML = '<div class="history-empty">加载中…</div>';
+  $('#historyModal').hidden = false;
+  try {
+    const data = await api(`/api/rules/${encodeURIComponent(rule.id)}/versions`);
+    if (!data.versions || !data.versions.length) {
+      list.innerHTML = '<div class="history-empty">这条规则还没有变更历史，当前是 v1。</div>';
+      return;
+    }
+    list.innerHTML = data.versions.map((version) => {
+      const snapshot = version.snapshot || {};
+      const source = snapshot.source || {};
+      const sourceText = source.note || source.url || '—';
+      return `
+        <div class="history-item">
+          <div class="history-head">
+            <strong>v${esc(version.version)}</strong>
+            <span>${esc(fmtDate(version.changedAt))}</span>
+          </div>
+          <div class="history-note">${esc(version.changeNote || '—')}</div>
+          <div class="history-snapshot">
+            <div>标题：${esc(snapshot.title || '—')}</div>
+            <div>内容：${esc(snapshot.content || '—')}</div>
+            <div>状态：${esc(STATUS_LABEL[snapshot.status] || snapshot.status || '—')} · 优先级：${esc(snapshot.priority ?? 50)} · 范围：${esc(snapshot.scope || 'general')}</div>
+            <div>来源：${esc(sourceText)}</div>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (error) {
+    list.innerHTML = `<div class="history-empty">加载失败：${esc(error.message)}</div>`;
+  }
+}
+
+function closeHistoryModal() {
+  $('#historyModal').hidden = true;
 }
 
 async function saveRule() {
@@ -676,7 +719,12 @@ async function importRules() {
       })
     });
     $('#importText').value = '';
-    showNotice('#ruleNotice', '', `已导入 ${result.count} 条草稿，确认后启用`);
+    const skipped = result.skipped?.length || 0;
+    const conflicts = result.conflicts?.length || 0;
+    let message = `已导入 ${result.count} 条草稿，确认后启用`;
+    if (skipped) message += `；跳过重复 ${skipped} 条`;
+    if (conflicts) message += `；疑似冲突 ${conflicts} 条`;
+    showNotice('#ruleNotice', '', message);
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
