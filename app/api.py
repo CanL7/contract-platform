@@ -159,7 +159,11 @@ async def run_extraction(request: Request, document_id: str):
     body = await read_json(request)
     if not store.get_document(document_id):
         raise PlatformError(404, "document_not_found", "文档不存在")
+    if queue.active_job(document_id):
+        raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
     jobs = queue.enqueue([document_id], body.get("model"), str(body.get("scope") or "general"))
+    if not jobs:
+        raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
     return JSONResponse(status_code=202, content={"ok": True, "job": jobs[0]})
 
 
@@ -180,12 +184,20 @@ async def create_jobs(request: Request):
     if missing:
         raise PlatformError(404, "document_not_found", f"文档不存在：{missing[0]}")
     jobs = queue.enqueue(document_ids, body.get("model"), str(body.get("scope") or "general"))
-    return JSONResponse(status_code=202, content={"ok": True, "jobs": jobs})
+    return JSONResponse(
+        status_code=202,
+        content={"ok": True, "jobs": jobs, "skipped": len(document_ids) - len(jobs)},
+    )
 
 
 @app.get("/api/jobs")
 async def list_jobs():
     return {"jobs": queue.list_jobs(), "concurrency": queue.concurrency()}
+
+
+@app.delete("/api/jobs")
+async def clear_finished_jobs():
+    return {"ok": True, "removed": queue.clear_finished()}
 
 
 @app.get("/api/jobs/{job_id}")

@@ -112,6 +112,14 @@ def list_jobs() -> list[dict[str, Any]]:
     return store.list_jobs()
 
 
+def active_job(document_id: str) -> dict[str, Any] | None:
+    return store.active_job(document_id)
+
+
+def clear_finished() -> int:
+    return store.clear_finished_jobs()
+
+
 def get_job(job_id: str) -> dict[str, Any] | None:
     return store.get_job(job_id)
 
