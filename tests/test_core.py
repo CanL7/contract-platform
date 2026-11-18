@@ -142,6 +142,8 @@ def test_locate_quote() -> None:
           str(ellipsis))
     check("尾段在前段之前返回空",
           locate_quote("乙方应开具发票。中间内容。甲方应支付价款。", "甲方…乙方") is None)
+    check("省略号间隔超限返回空",
+          locate_quote("甲方" + "无" * 60 + "乙方", "甲方…乙方") is None)
 
     rare = "𠮷𠮷" + target
     rare_hit = locate_quote(rare, target)

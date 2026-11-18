@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -145,18 +146,36 @@ async def document_detail(document_id: str):
 
 
 _TEXT_CACHE: dict[str, tuple[int, list[Any]]] = {}
+_TEXT_CACHE_LOCK = threading.Lock()
 
 
 def _cached_pages(document_id: str, document: dict[str, Any]) -> list[Any]:
-    """按 document_id 缓存解析后的页列表，文件 mtime 变化时失效。"""
+    """按 document_id 缓存解析后的页列表，文件 mtime 变化时失效。
+
+    解析是同步 IO/CPU 工作：用「双重检查 + 锁」避免同一文档并发首次请求被重复解析；
+    文件在检查后被删除时统一转成 410，而不是抛出未包装的 FileNotFoundError。
+    """
     path = Path(document["storedPath"])
-    mtime = path.stat().st_mtime_ns
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+
     cached = _TEXT_CACHE.get(document_id)
     if cached and cached[0] == mtime:
         return cached[1]
-    parsed = parse_document(document["filename"], path.read_bytes())
-    _TEXT_CACHE[document_id] = (mtime, parsed.pages)
-    return parsed.pages
+
+    with _TEXT_CACHE_LOCK:
+        cached = _TEXT_CACHE.get(document_id)
+        if cached and cached[0] == mtime:
+            return cached[1]
+        try:
+            data = path.read_bytes()
+        except OSError:
+            raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+        parsed = parse_document(document["filename"], data)
+        _TEXT_CACHE[document_id] = (mtime, parsed.pages)
+        return parsed.pages
 
 
 @app.get("/api/documents/{document_id}/text")

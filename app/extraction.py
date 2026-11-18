@@ -61,6 +61,8 @@ def verify_quote(quote: str, source: str) -> tuple[bool, str]:
 
 _ELLIPSIS_RE = re.compile(r"…{1,3}|\.{3,}")
 _WS_SPLIT_RE = re.compile(r"(\s+)")
+# 省略号两端片段之间允许的最大间隔（字符数），避免跨条款/跨段落误匹配
+_ELLIPSIS_MAX_GAP = 50
 
 
 def _flexible_pattern(text: str) -> str:
@@ -88,7 +90,8 @@ def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
 
     pieces = [_flexible_pattern(piece.strip()) for piece in _ELLIPSIS_RE.split(quote) if piece.strip()]
     if len(pieces) >= 2:
-        match = re.compile(".*?".join(pieces), re.S).search(page_text)
+        gap = ".{0,%d}?" % _ELLIPSIS_MAX_GAP
+        match = re.compile(gap.join(pieces), re.S).search(page_text)
         if match:
             return _utf16_len(page_text[:match.start()]), _utf16_len(page_text[:match.end()])
 
@@ -133,7 +136,10 @@ class Extractor:
             page = getattr(hit, "page", None)
             if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
                 page = chunk.page_start
-            offset = locate_quote(self.pages.get(page, ""), quote) if verified else None
+            # 只在单页 chunk 内定位偏移：跨页 chunk 的 quote 可能落在其它页，
+            # 按 page_start 去整页找会错位或误匹配，宁可不给偏移让前端展示整页。
+            single_page = chunk.page_start == chunk.page_end
+            offset = locate_quote(self.pages.get(page, ""), quote) if (verified and single_page) else None
             results.append({"key": key, "value": value, "quote": quote, "page": page,
                             "chunk": chunk.index, "verified": verified, "reason": reason,
                             "offsetStart": offset[0] if offset else None,

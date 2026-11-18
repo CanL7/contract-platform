@@ -615,8 +615,13 @@ function renderDetail(doc, extraction) {
 
 /* ---------- 原文定位 ---------- */
 
+let textModalToken = 0;
+
 function closeTextModal() {
+  textModalToken += 1; // 作废进行中的请求，避免关闭后旧响应仍覆盖弹窗
   $('#textModal').hidden = true;
+  $('#pageText').textContent = '';
+  $('#textMeta').textContent = '';
 }
 
 function isValidOffset(text, start, end) {
@@ -631,9 +636,14 @@ function renderHighlightedText(text, start, end) {
 
 async function openSourceModal(page, offsetStart, offsetEnd) {
   const doc = state.currentDoc;
-  if (!doc || !page) return;
+  if (!doc || !doc.id || !Number.isInteger(page)) {
+    toast('无法定位到原文页面', 'err');
+    return;
+  }
+  const token = ++textModalToken;
   try {
     const data = await api(`/api/documents/${doc.id}/text?page=${page}`);
+    if (token !== textModalToken) return; // 已关闭或切到别的字段，丢弃过期响应
     $('#textModalTitle').textContent = `${doc.filename} · 第 ${data.page} 页`;
     $('#textMeta').textContent = isValidOffset(data.text, offsetStart, offsetEnd)
       ? `高亮区间 ${offsetStart}–${offsetEnd}`
@@ -643,6 +653,7 @@ async function openSourceModal(page, offsetStart, offsetEnd) {
     const hit = $('#pageText mark.quote-hit');
     if (hit) hit.scrollIntoView({ block: 'center' });
   } catch (error) {
+    if (token !== textModalToken) return; // 过期请求的错误也不提示
     toast(error.message, 'err');
   }
 }
