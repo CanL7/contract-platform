@@ -407,6 +407,7 @@ def create_jobs(document_ids: list[str], model: str | None, scope: str,
     created: list[dict[str, Any]] = []
     stamp = now()
     with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         for document_id in document_ids:
             active = connection.execute(
                 "SELECT 1 FROM jobs WHERE document_id = ?"
@@ -465,10 +466,13 @@ def active_job(document_id: str) -> dict[str, Any] | None:
 
 def clear_finished_jobs() -> int:
     with db() as connection:
-        cursor = connection.execute(
+        count = connection.execute(
+            "SELECT COUNT(*) FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled')"
+        ).fetchone()[0]
+        connection.execute(
             "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled')"
         )
-        return cursor.rowcount
+        return int(count)
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:

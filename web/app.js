@@ -316,14 +316,18 @@ function renderQueue() {
   const running = jobs.filter((job) => job.status === 'running').length;
   const queued = jobs.filter((job) => job.status === 'queued').length;
   const active = jobs.some((job) => job.status === 'queued' || job.status === 'running');
-  const settled = jobs.length > 0 && !active;
-  if (active) {
+  const wasActive = Boolean(state.queueActive);
+  state.queueActive = active;
+  if (active && !wasActive) {
     state.queueManual = false;
     if ($('#queuePanel').classList.contains('collapsed')) setQueueCollapsed(false);
-  } else if (settled && !state.queueManual && !$('#queuePanel').classList.contains('collapsed')) {
+  } else if (!active && jobs.length && !state.queueManual
+    && !$('#queuePanel').classList.contains('collapsed')) {
     setQueueCollapsed(true);
   }
-  const stateText = running ? `${running} 处理中` : queued ? `${queued} 排队` : '空闲';
+  let stateText = '空闲';
+  if (running) stateText = `${running} 处理中`;
+  else if (queued) stateText = `${queued} 排队`;
   const summary = jobs.length
     ? `${done}/${jobs.length} 完成 · ${stateText}`
     : '空闲';
@@ -372,17 +376,23 @@ function setQueueCollapsed(collapsed, manual = false) {
 function syncRunButton() {
   const button = $('#runBtn');
   if (!button || !state.currentDoc) return;
+  const run = runButtonState(state.currentDoc.id, state.extraction);
+  button.disabled = Boolean(run.active);
+  button.textContent = run.label;
+  button.title = run.active ? '该文档已在队列中' : '';
+}
+
+function runButtonState(docId, extraction) {
   const active = state.jobs.find((job) =>
-    job.documentId === state.currentDoc.id
+    job.documentId === docId
     && (job.status === 'queued' || job.status === 'running'));
-  button.disabled = Boolean(active);
-  button.textContent = active
-    ? (active.status === 'running' ? '抽取中…' : '排队中…')
-    : (state.extraction ? '重新抽取' : '开始抽取');
-  button.title = active ? '该文档已在队列中' : '';
+  let label = extraction ? '重新抽取' : '开始抽取';
+  if (active) label = active.status === 'running' ? '抽取中…' : '排队中…';
+  return { active, label };
 }
 
 async function clearFinishedJobs() {
+  if (!window.confirm('清空所有已结束的任务记录？')) return;
   try {
     const result = await api('/api/jobs', { method: 'DELETE' });
     await loadJobs();
@@ -430,21 +440,21 @@ function renderDetail(doc, extraction) {
   if (extraction) {
     facts.push(`<span>抽取于 <span class="num">${fmtDate(extraction.createdAt)}</span></span>`);
     facts.push(`<span>模型 <span class="num">${esc(extraction.modelUsed)}</span></span>`);
-    facts.push(`<span><span class="num">${(extraction.latencyMs / 1000).toFixed(1)}</span> 秒</span>`);
+    facts.push(`<span><span class="num">${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}</span> 秒</span>`);
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
 
   const metricFields = extraction?.fields || {};
   const metricMissing = extraction?.missing || [];
   const metricStats = extraction?.stats || {};
-  const metricTotal = state.fields.length || 12;
+  const metricTotal = state.fields.length || 0;
   const metricFilled = Object.keys(metricFields).length;
   const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
   const metrics = extraction
     ? `<div class="metric-strip">
         <div class="metric ${metricMissing.length ? 'warn' : 'ok'}">
           <span class="metric-label">字段完整度</span>
-          <strong>${metricFilled}/${metricTotal}</strong>
+          <strong>${metricFilled}/${metricTotal || '—'}</strong>
           <div class="metric-bar"><i style="width:${metricPercent}%"></i></div>
         </div>
         <div class="metric ${metricStats.verified === metricStats.hits ? 'ok' : ''}">
@@ -453,7 +463,7 @@ function renderDetail(doc, extraction) {
         </div>
         <div class="metric">
           <span class="metric-label">抽取用时</span>
-          <strong>${(extraction.latencyMs / 1000).toFixed(1)}s</strong>
+          <strong>${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}s</strong>
         </div>
         <div class="metric">
           <span class="metric-label">模型</span>
@@ -462,11 +472,7 @@ function renderDetail(doc, extraction) {
       </div>`
     : '';
 
-  const activeJob = state.jobs.find((job) =>
-    job.documentId === doc.id && (job.status === 'queued' || job.status === 'running'));
-  const runLabel = activeJob
-    ? (activeJob.status === 'running' ? '抽取中…' : '排队中…')
-    : (extraction ? '重新抽取' : '开始抽取');
+  const run = runButtonState(doc.id, extraction);
 
   const head = `
     <div class="doc-head">
@@ -475,7 +481,7 @@ function renderDetail(doc, extraction) {
       ${metrics}
       <div class="doc-actions">
         <button class="button primary" id="runBtn" type="button"
-          ${activeJob ? 'disabled' : ''} title="${activeJob ? '该文档已在队列中' : ''}">${runLabel}</button>
+          ${run.active ? 'disabled' : ''} title="${run.active ? '该文档已在队列中' : ''}">${run.label}</button>
         ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
         ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
         <button class="button ghost" id="deleteBtn" type="button">删除</button>
