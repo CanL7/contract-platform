@@ -225,6 +225,33 @@ def test_jobs() -> None:
                   and "写库故障" in jobs[extra_job["id"]]["error"])
 
 
+def test_deploy_files() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
+    check("Dockerfile 健康检查", "HEALTHCHECK" in dockerfile and "/api/health" in dockerfile)
+
+    compose = (ROOT / "docker-compose.yml").read_text("utf-8")
+    check("Compose 端口映射", "8100:8100" in compose)
+    check("Compose 数据挂载", "./data:/app/data" in compose)
+    check("Compose 应用监听", "HOST: 0.0.0.0" in compose)
+    check("Compose Ollama profile", "profiles:" in compose and "ollama" in compose)
+    check("Compose 健康检查", "healthcheck:" in compose and "/api/health" in compose)
+
+    dockerignore = (ROOT / ".dockerignore").read_text("utf-8")
+    check("Dockerignore 排除虚拟环境", ".venv/" in dockerignore)
+    check("Dockerignore 排除数据", "data/" in dockerignore)
+    check("Dockerignore 排除密钥", ".env" in dockerignore)
+
+    for script in ("scripts/start.ps1", "scripts/start.sh", "scripts/stop.ps1", "scripts/stop.sh"):
+        check(f"脚本存在 {script}", (ROOT / script).exists())
+
+    main_src = (ROOT / "app" / "main.py").read_text("utf-8")
+    check("启动入口支持 HOST", '"HOST"' in main_src)
+    config_src = (ROOT / "app" / "config.py").read_text("utf-8")
+    check("Ollama 地址可配置", "OLLAMA_BASE_URL" in config_src)
+
+
 def main() -> int:
     try:
         test_rules()
@@ -232,6 +259,7 @@ def main() -> int:
         test_evidence_and_merge()
         test_api()
         test_jobs()
+        test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)
     print("\n" + ("ALL PASS" if not failures else "FAILED: " + ", ".join(failures)))

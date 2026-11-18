@@ -39,7 +39,7 @@ contract-platform/
 └── config.json          模型与分块参数
 ```
 
-## 启动
+## 本地启动
 
 ```bash
 cd contract-platform
@@ -53,6 +53,58 @@ py -3.14 -m venv .venv
 ```
 
 打开 http://localhost:8100 。
+
+## 容器部署（推荐）
+
+前置条件：已安装 Docker Desktop / Docker Engine，并确认 `docker compose version` 可用。
+
+Windows PowerShell：
+
+```powershell
+cd contract-platform
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+macOS / Linux：
+
+```bash
+cd contract-platform
+bash scripts/start.sh
+```
+
+脚本会自动：从 `.env.example` 生成 `.env`（如果不存在）、构建镜像、后台启动容器、轮询 `/api/health`。看到 `服务已启动：http://localhost:8100` 即可访问。
+
+- 健康检查：`http://localhost:8100/api/health`
+- 应用端口：`8100`
+- 数据目录：宿主机 `./data` 挂载到容器 `/app/data`，SQLite、上传文件、导出文件都在这里，不会丢失
+- API Key：在 `.env` 里填 `DEEPSEEK_API_KEY`；不填则使用本地 Ollama（需要下面额外启动 Ollama）
+- 停止服务：
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
+  ```
+
+  ```bash
+  bash scripts/stop.sh
+  ```
+
+### 可选：使用本地 Ollama
+
+Ollama 在 Compose 里是独立 profile，默认不启动，避免拉取大模型拖慢首次部署。
+
+```bash
+docker compose --profile ollama up -d
+docker compose exec ollama ollama pull qwen3:8b-8k
+```
+
+平台默认通过 `http://ollama:11434/v1` 访问容器内的 Ollama。  
+如果 Ollama 跑在宿主机而不是容器里，在 `.env` 中设置：
+
+```text
+OLLAMA_BASE_URL=http://host.docker.internal:11434/v1
+```
+
+容器化部署从启动到健康检查通过通常 1–3 分钟；首次构建需要下载基础镜像和 Python 依赖。
 
 ## 界面
 

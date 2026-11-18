@@ -25,6 +25,13 @@ CONFIG: dict[str, Any] = json.loads((BASE / "config.json").read_text("utf-8"))
 for _name, _provider in CONFIG["providers"].items():
     _provider["name"] = _name
 
+_ollama_base = os.environ.get("OLLAMA_BASE_URL")
+if _ollama_base and "ollama" in CONFIG["providers"]:
+    _ollama_base = _ollama_base.rstrip("/")
+    if not _ollama_base.endswith("/v1"):
+        _ollama_base += "/v1"
+    CONFIG["providers"]["ollama"]["baseUrl"] = _ollama_base
+
 
 def load_env(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
