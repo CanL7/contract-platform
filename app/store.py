@@ -408,6 +408,13 @@ def create_jobs(document_ids: list[str], model: str | None, scope: str,
     stamp = now()
     with db() as connection:
         for document_id in document_ids:
+            active = connection.execute(
+                "SELECT 1 FROM jobs WHERE document_id = ?"
+                " AND status IN ('queued', 'running') LIMIT 1",
+                (document_id,),
+            ).fetchone()
+            if active:
+                continue
             job_id = new_id("job")
             connection.execute(
                 "INSERT INTO jobs (id, document_id, model, scope, status, created_at)"
@@ -442,6 +449,26 @@ def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
             (limit,),
         ).fetchall()
     return [_job_with_name(row) for row in rows]
+
+
+def active_job(document_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute(
+            "SELECT j.*, d.filename AS document_name FROM jobs j"
+            " LEFT JOIN documents d ON d.id = j.document_id"
+            " WHERE j.document_id = ? AND j.status IN ('queued', 'running')"
+            " ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
+            (document_id,),
+        ).fetchone()
+    return _job_with_name(row) if row else None
+
+
+def clear_finished_jobs() -> int:
+    with db() as connection:
+        cursor = connection.execute(
+            "DELETE FROM jobs WHERE status IN ('succeeded', 'failed', 'cancelled')"
+        )
+        return cursor.rowcount
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:

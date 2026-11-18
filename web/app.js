@@ -121,6 +121,11 @@ function bindGlobal() {
   $('#modalSave').addEventListener('click', saveRule);
   $('#historyClose').addEventListener('click', closeHistoryModal);
   $('#historyCancel').addEventListener('click', closeHistoryModal);
+  $('#queueToggle').addEventListener('click', () => {
+    setQueueCollapsed(!$('#queuePanel').classList.contains('collapsed'), true);
+  });
+  $('#clearJobs').addEventListener('click', clearFinishedJobs);
+  setQueueCollapsed(localStorage.getItem('queueCollapsed') === '1');
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
@@ -257,12 +262,14 @@ async function uploadBatch(files) {
   });
   if (!documentIds.length) return;
   try {
-    await api('/api/jobs', {
+    const queued = await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ documentIds, model })
     });
-    toast(`已加入队列 ${documentIds.length} 项`);
+    toast(queued.skipped
+      ? `已加入队列 ${queued.jobs.length} 项，${queued.skipped} 项已在队列中`
+      : `已加入队列 ${queued.jobs.length} 项`);
     await loadDocuments(false);
     await loadJobs();
   } catch (error) {
@@ -304,10 +311,21 @@ function renderQueue() {
   const list = $('#jobList');
   if (!list) return;
   const jobs = state.jobs;
+  $('#queuePanel').classList.toggle('is-empty', jobs.length === 0);
   const done = jobs.filter((job) => SETTLED_STATUS.has(job.status)).length;
   const running = jobs.filter((job) => job.status === 'running').length;
+  const queued = jobs.filter((job) => job.status === 'queued').length;
+  const active = jobs.some((job) => job.status === 'queued' || job.status === 'running');
+  const settled = jobs.length > 0 && !active;
+  if (active) {
+    state.queueManual = false;
+    if ($('#queuePanel').classList.contains('collapsed')) setQueueCollapsed(false);
+  } else if (settled && !state.queueManual && !$('#queuePanel').classList.contains('collapsed')) {
+    setQueueCollapsed(true);
+  }
+  const stateText = running ? `${running} 处理中` : queued ? `${queued} 排队` : '空闲';
   const summary = jobs.length
-    ? `${done}/${jobs.length} 完成 · ${running}/${state.queueConcurrency} 处理中`
+    ? `${done}/${jobs.length} 完成 · ${stateText}`
     : '空闲';
   const width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
   const statusLabel = {
@@ -337,6 +355,41 @@ function renderQueue() {
   list.querySelectorAll('[data-job-act]').forEach((button) => {
     button.addEventListener('click', () => jobAction(button.dataset.jobAct, button.dataset.id));
   });
+  syncRunButton();
+}
+
+function setQueueCollapsed(collapsed, manual = false) {
+  const panel = $('#queuePanel');
+  const button = $('#queueToggle');
+  if (!panel || !button) return;
+  panel.classList.toggle('collapsed', collapsed);
+  button.textContent = collapsed ? '展开' : '收起';
+  button.setAttribute('aria-expanded', String(!collapsed));
+  localStorage.setItem('queueCollapsed', collapsed ? '1' : '0');
+  if (manual) state.queueManual = !collapsed;
+}
+
+function syncRunButton() {
+  const button = $('#runBtn');
+  if (!button || !state.currentDoc) return;
+  const active = state.jobs.find((job) =>
+    job.documentId === state.currentDoc.id
+    && (job.status === 'queued' || job.status === 'running'));
+  button.disabled = Boolean(active);
+  button.textContent = active
+    ? (active.status === 'running' ? '抽取中…' : '排队中…')
+    : (state.extraction ? '重新抽取' : '开始抽取');
+  button.title = active ? '该文档已在队列中' : '';
+}
+
+async function clearFinishedJobs() {
+  try {
+    const result = await api('/api/jobs', { method: 'DELETE' });
+    await loadJobs();
+    if (result.removed) toast(`已清空 ${result.removed} 条任务记录`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
 }
 
 async function jobAction(action, jobId) {
@@ -381,12 +434,48 @@ function renderDetail(doc, extraction) {
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
 
+  const metricFields = extraction?.fields || {};
+  const metricMissing = extraction?.missing || [];
+  const metricStats = extraction?.stats || {};
+  const metricTotal = state.fields.length || 12;
+  const metricFilled = Object.keys(metricFields).length;
+  const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
+  const metrics = extraction
+    ? `<div class="metric-strip">
+        <div class="metric ${metricMissing.length ? 'warn' : 'ok'}">
+          <span class="metric-label">字段完整度</span>
+          <strong>${metricFilled}/${metricTotal}</strong>
+          <div class="metric-bar"><i style="width:${metricPercent}%"></i></div>
+        </div>
+        <div class="metric ${metricStats.verified === metricStats.hits ? 'ok' : ''}">
+          <span class="metric-label">原文回查</span>
+          <strong>${metricStats.verified ?? 0}/${metricStats.hits ?? 0}</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">抽取用时</span>
+          <strong>${(extraction.latencyMs / 1000).toFixed(1)}s</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">模型</span>
+          <strong class="metric-model">${esc(extraction.modelUsed)}</strong>
+        </div>
+      </div>`
+    : '';
+
+  const activeJob = state.jobs.find((job) =>
+    job.documentId === doc.id && (job.status === 'queued' || job.status === 'running'));
+  const runLabel = activeJob
+    ? (activeJob.status === 'running' ? '抽取中…' : '排队中…')
+    : (extraction ? '重新抽取' : '开始抽取');
+
   const head = `
     <div class="doc-head">
       <h2>${esc(doc.filename)}</h2>
       <div class="facts">${facts.join('')}</div>
+      ${metrics}
       <div class="doc-actions">
-        <button class="button primary" id="runBtn" type="button">${extraction ? '重新抽取' : '开始抽取'}</button>
+        <button class="button primary" id="runBtn" type="button"
+          ${activeJob ? 'disabled' : ''} title="${activeJob ? '该文档已在队列中' : ''}">${runLabel}</button>
         ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
         ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
         <button class="button ghost" id="deleteBtn" type="button">删除</button>
@@ -434,7 +523,9 @@ function renderDetail(doc, extraction) {
   notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
     ${missing.length
       ? `字段 ${total - missing.length}/${total}，缺失：${esc(missingLabels.join('、'))}`
-      : `字段 ${total}/${total}，全部找到`}</div>`);
+      : `字段 ${total}/${total}，全部找到`}
+    <div class="note-bar"><i style="width:${Math.round((total - missing.length) / total * 100)}%"></i></div>
+  </div>`);
   notes.push(`<div class="note-item ${stats.verified === stats.hits ? 'ok' : ''}"><span class="note-title">回查</span>
     命中 ${stats.hits ?? 0} 条候选，${stats.verified ?? 0} 条通过原文核对。</div>`);
   if (extraction.fallback) {
