@@ -91,6 +91,41 @@ def test_parsers() -> None:
     check("分块保留页码", all(chunk.page_start >= 1 for chunk in chunks))
 
 
+def test_tables() -> None:
+    from app.parsers import TABLE_START, TABLE_END
+
+    # DOCX 表格：识别并还原为行结构，行 = 一条
+    docx = parse_document("purchase_sample.docx", (SAMPLES / "purchase_sample.docx").read_bytes())
+    check("DOCX 识别表格", docx.table_count >= 1, str(docx.table_count))
+    docx_text = "\n".join(page.text for page in docx.pages)
+    check("DOCX 表格还原行结构", "预付款 | 30%" in docx_text, docx_text[:120])
+    check("DOCX 表格标记完整", TABLE_START in docx_text and TABLE_END in docx_text)
+
+    # PDF 表格：识别并还原，且剔除散乱文字（正文不残留表格单元格短行）
+    pdf = parse_document("payment_table_sample.pdf", (SAMPLES / "payment_table_sample.pdf").read_bytes())
+    check("PDF 识别表格", pdf.table_count >= 1, str(pdf.table_count))
+    pdf_text = "\n".join(page.text for page in pdf.pages)
+    check("PDF 表格还原行结构", "第一期 | 2026-01-10" in pdf_text, pdf_text[:160])
+    # 表格区域不应再散落在正文（金额不应单独成行出现在标记外）
+    outside = pdf_text.split(TABLE_START)[0]
+    check("PDF 剔除表格散乱文字", "￥216,000.00" not in outside, outside[:120])
+
+    # 分块：表格行不拆散，作为完整 chunk 保留
+    docx_chunks = split_pages(docx.pages, 1800, 150, 40)
+    table_chunks = [c for c in docx_chunks if "预付款 | 30%" in c.text]
+    check("DOCX 分块保留表格整块", len(table_chunks) == 1, str(len(table_chunks)))
+    if table_chunks:
+        check("DOCX 表格行不拆散", "质保金 | 10%" in table_chunks[0].text,
+              table_chunks[0].text[:120])
+
+    pdf_chunks = split_pages(pdf.pages, 1800, 150, 40)
+    pdf_table_chunks = [c for c in pdf_chunks if "第一期 | 2026-01-10" in c.text]
+    check("PDF 分块保留表格整块", len(pdf_table_chunks) == 1, str(len(pdf_table_chunks)))
+    if pdf_table_chunks:
+        check("PDF 表格行不拆散", "第三期 | 2029-04-10" in pdf_table_chunks[0].text,
+              pdf_table_chunks[0].text[:120])
+
+
 def test_evidence_and_merge() -> None:
     source = "乙方逾期交付的，每逾期一日按合同总价的 0.5‰ 支付违约金。"
     check("证据命中", verify_quote("按合同总价的 0.5‰ 支付违约金", source)[0])
@@ -229,6 +264,7 @@ def main() -> int:
     try:
         test_rules()
         test_parsers()
+        test_tables()
         test_evidence_and_merge()
         test_api()
         test_jobs()

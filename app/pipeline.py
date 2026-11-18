@@ -50,6 +50,8 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
         return extractor.extract_chunk(chunk, per_chunk_rules[chunk.index])
 
     warnings: list[str] = list(parsed.warnings)
+    if getattr(parsed, "table_count", 0):
+        warnings.append(f"已识别并还原 {parsed.table_count} 处表格为行结构")
     hits: list[dict[str, Any]] = []
     failures: list[str] = []
     workers = max(1, int(CONFIG["concurrency"]))
