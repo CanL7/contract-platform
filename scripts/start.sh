@@ -3,29 +3,47 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "未找到 docker，请先安装 Docker Desktop / Docker Engine。" >&2
+  echo "Docker not found. Install Docker Desktop / Docker Engine." >&2
   exit 1
 fi
 if ! docker compose version >/dev/null 2>&1; then
-  echo "Docker Compose 不可用，请确认 Docker 已启动。" >&2
+  echo "Docker Compose is not available. Start Docker first." >&2
   exit 1
 fi
 
 if [ ! -f .env ]; then
   cp .env.example .env
-  echo "已生成 .env，请按需填写 DEEPSEEK_API_KEY；留空则使用本地 Ollama。"
+  echo ".env created. Fill DEEPSEEK_API_KEY if needed; leave empty for local Ollama."
+fi
+
+port="$(sed -n 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)"
+port="${port:-8100}"
+case "$port" in
+  ''|*[!0-9]*) echo "Invalid PORT in .env: $port" >&2; exit 1 ;;
+esac
+if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+  echo "PORT out of range (1-65535): $port" >&2
+  exit 1
 fi
 
 docker compose up -d --build
 
-echo "等待服务健康检查..."
+cid="$(docker compose ps -q app)"
+if [ -z "$cid" ]; then
+  echo "App container not found after compose up." >&2
+  exit 1
+fi
+cid="$(printf '%s\n' "$cid" | head -n 1)"
+
+echo "Waiting for container health check..."
 for i in $(seq 1 60); do
-  if curl -fsS http://127.0.0.1:8100/api/health >/dev/null 2>&1; then
-    echo "服务已启动：http://localhost:8100"
+  status="$(docker inspect --format '{{.State.Health.Status}}' "$cid" 2>/dev/null || true)"
+  if [ "$status" = "healthy" ]; then
+    echo "Service is up: http://localhost:$port"
     exit 0
   fi
   sleep 1
 done
 
-echo "服务 60 秒内未就绪，请运行 docker compose logs app 查看。" >&2
+echo "Service not healthy within 60s. Run: docker compose logs app" >&2
 exit 1

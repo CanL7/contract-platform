@@ -228,26 +228,54 @@ def test_jobs() -> None:
 def test_deploy_files() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
     check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 非 root 用户", "USER appuser" in dockerfile and "useradd" in dockerfile)
+    check("Dockerfile 动态健康检查",
+          "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
     check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
-    check("Dockerfile 健康检查", "HEALTHCHECK" in dockerfile and "/api/health" in dockerfile)
 
     compose = (ROOT / "docker-compose.yml").read_text("utf-8")
-    check("Compose 端口映射", "8100:8100" in compose)
+    check("Compose 端口变量化", "${PORT:-8100}:${PORT:-8100}" in compose)
+    check("Compose 容器端口变量化", "PORT: ${PORT:-8100}" in compose)
     check("Compose 数据挂载", "./data:/app/data" in compose)
     check("Compose 应用监听", "HOST: 0.0.0.0" in compose)
     check("Compose Ollama profile", "profiles:" in compose and "ollama" in compose)
+    check("Compose Ollama 默认宿主地址", "host.docker.internal:11434/v1" in compose)
+    check("Compose host-gateway", "host-gateway" in compose)
     check("Compose 健康检查", "healthcheck:" in compose and "/api/health" in compose)
 
     dockerignore = (ROOT / ".dockerignore").read_text("utf-8")
-    check("Dockerignore 排除虚拟环境", ".venv/" in dockerignore)
-    check("Dockerignore 排除数据", "data/" in dockerignore)
-    check("Dockerignore 排除密钥", ".env" in dockerignore)
+    for token in (".venv/", "data/", ".env", "*.db", ".ruff_cache/", "dist/", "build/"):
+        check(f"Dockerignore 排除 {token}", token in dockerignore)
+
+    env_example = (ROOT / ".env.example").read_text("utf-8")
+    check("env 示例包含 PORT", "PORT=8100" in env_example)
+    check("env 示例 Ollama 默认宿主地址", "host.docker.internal:11434/v1" in env_example)
 
     for script in ("scripts/start.ps1", "scripts/start.sh", "scripts/stop.ps1", "scripts/stop.sh"):
         check(f"脚本存在 {script}", (ROOT / script).exists())
 
+    start_ps = (ROOT / "scripts" / "start.ps1").read_text("utf-8")
+    check("start.ps1 使用容器健康状态", "State.Health.Status" in start_ps)
+    check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
+    check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
+
+    start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
+    check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
+    check("start.sh 不依赖 curl", "curl" not in start_sh)
+
+    stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
+    check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)
+    check("stop.ps1 处理 docker 缺失", "ProgramW6432" in stop_ps)
+
+    stop_sh = (ROOT / "scripts" / "stop.sh").read_text("utf-8")
+    check("stop.sh 检查 compose", "docker compose version" in stop_sh)
+
+    gitattributes = (ROOT / ".gitattributes").read_text("utf-8")
+    check("Shell 脚本强制 LF", "*.sh text eol=lf" in gitattributes)
+
     main_src = (ROOT / "app" / "main.py").read_text("utf-8")
     check("启动入口支持 HOST", '"HOST"' in main_src)
+    check("启动入口校验 PORT", "Invalid PORT" in main_src)
     config_src = (ROOT / "app" / "config.py").read_text("utf-8")
     check("Ollama 地址可配置", "OLLAMA_BASE_URL" in config_src)
 

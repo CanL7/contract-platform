@@ -1,11 +1,39 @@
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
-$docker = (Get-Command docker -ErrorAction SilentlyContinue).Source
-if (-not $docker) {
-    $docker = Join-Path ${env:ProgramFiles} 'Docker\Docker\resources\bin\docker.exe'
+function Get-DockerExecutable {
+    $cmd = Get-Command docker -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $programFiles = $env:ProgramW6432
+    if (-not $programFiles) {
+        $programFiles = $env:ProgramFiles
+    }
+    if ($programFiles) {
+        $candidate = Join-Path $programFiles 'Docker\Docker\resources\bin\docker.exe'
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+    return $null
 }
-if (-not (Test-Path $docker)) {
+
+function Get-DotEnvValue {
+    param([string]$Name, [string]$Default)
+    if (-not (Test-Path '.env')) {
+        return $Default
+    }
+    foreach ($line in Get-Content '.env') {
+        if ($line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*(.*?)\s*$')) {
+            return $Matches[1]
+        }
+    }
+    return $Default
+}
+
+$docker = Get-DockerExecutable
+if (-not $docker) {
     throw 'docker.exe not found. Install Docker Desktop and restart the terminal.'
 }
 
@@ -19,25 +47,33 @@ if (-not (Test-Path '.env')) {
     Write-Host '.env created. Fill DEEPSEEK_API_KEY if needed; leave empty for local Ollama.'
 }
 
+$port = Get-DotEnvValue -Name 'PORT' -Default '8100'
+if ($port -notmatch '^\d+$' -or [int]$port -lt 1 -or [int]$port -gt 65535) {
+    throw "Invalid PORT in .env: $port"
+}
+
 & $docker compose up -d --build
 if ($LASTEXITCODE -ne 0) {
     throw 'docker compose up failed.'
 }
 
-Write-Host 'Waiting for health check...'
+$cid = (& $docker compose ps -q app).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $cid) {
+    throw 'App container not found after compose up.'
+}
+$cid = ($cid -split "`n")[0].Trim()
+
+Write-Host 'Waiting for container health check...'
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
-    try {
-        $response = Invoke-WebRequest -UseBasicParsing 'http://127.0.0.1:8100/api/health' -TimeoutSec 2
-        if ($response.StatusCode -eq 200) {
-            $ready = $true
-            break
-        }
-    } catch {
+    $status = (& $docker inspect --format '{{.State.Health.Status}}' $cid 2>$null).Trim()
+    if ($status -eq 'healthy') {
+        $ready = $true
+        break
     }
     Start-Sleep -Seconds 1
 }
 if (-not $ready) {
     throw 'Service not healthy within 60s. Run: docker compose logs app'
 }
-Write-Host 'Service is up: http://localhost:8100'
+Write-Host "Service is up: http://localhost:$port"

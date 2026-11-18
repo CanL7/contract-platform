@@ -8,3 +8,7 @@ __pycache__/
 *.log
 docs/
 tests/
+*.db
+.ruff_cache/
+dist/
+build/

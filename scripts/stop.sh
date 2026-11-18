@@ -3,7 +3,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 if ! command -v docker >/dev/null 2>&1; then
-  echo "未找到 docker，请先安装 Docker Desktop / Docker Engine。" >&2
+  echo "Docker not found. Install Docker Desktop / Docker Engine." >&2
+  exit 1
+fi
+if ! docker compose version >/dev/null 2>&1; then
+  echo "Docker Compose is not available. Start Docker first." >&2
   exit 1
 fi
 
