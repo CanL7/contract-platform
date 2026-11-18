@@ -143,19 +143,35 @@ async def document_detail(document_id: str):
     return {"document": document, "extractions": [{key: value for key, value in run.items()} for run in runs]}
 
 
+_TEXT_CACHE: dict[str, tuple[int, list[Any]]] = {}
+
+
+def _cached_pages(document_id: str, document: dict[str, Any]) -> list[Any]:
+    """按 document_id 缓存解析后的页列表，文件 mtime 变化时失效。"""
+    path = Path(document["storedPath"])
+    mtime = path.stat().st_mtime_ns
+    cached = _TEXT_CACHE.get(document_id)
+    if cached and cached[0] == mtime:
+        return cached[1]
+    parsed = parse_document(document["filename"], path.read_bytes())
+    _TEXT_CACHE[document_id] = (mtime, parsed.pages)
+    return parsed.pages
+
+
 @app.get("/api/documents/{document_id}/text")
-async def document_text(document_id: str, page: int = 1):
+def document_text(document_id: str, page: int = 1):
+    # 普通 def（非 async）：FastAPI 会把它放进线程池，避免阻塞事件循环。
     document = store.get_document(document_id)
     if not document:
         raise PlatformError(404, "document_not_found", "文档不存在")
     path = Path(document["storedPath"])
     if not path.exists():
         raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
-    parsed = parse_document(document["filename"], path.read_bytes())
-    page_obj = next((item for item in parsed.pages if item.number == page), None)
+    pages = _cached_pages(document_id, document)
+    page_obj = next((item for item in pages if item.number == page), None)
     if page_obj is None:
         raise PlatformError(404, "page_not_found", f"第 {page} 页不存在或没有可提取文字")
-    return {"page": page_obj.number, "text": page_obj.text, "total": len(parsed.pages)}
+    return {"page": page_obj.number, "text": page_obj.text, "total": len(pages)}
 
 
 @app.delete("/api/documents/{document_id}")

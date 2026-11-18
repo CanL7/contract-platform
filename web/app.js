@@ -500,10 +500,13 @@ function closeTextModal() {
   $('#textModal').hidden = true;
 }
 
-function renderHighlightedText(text, start, end) {
-  const valid = Number.isInteger(start) && Number.isInteger(end)
+function isValidOffset(text, start, end) {
+  return Number.isInteger(start) && Number.isInteger(end)
     && start >= 0 && end >= start && end <= text.length;
-  if (!valid) return esc(text);
+}
+
+function renderHighlightedText(text, start, end) {
+  if (!isValidOffset(text, start, end)) return esc(text);
   return `${esc(text.slice(0, start))}<mark class="quote-hit">${esc(text.slice(start, end))}</mark>${esc(text.slice(end))}`;
 }
 
@@ -513,7 +516,7 @@ async function openSourceModal(page, offsetStart, offsetEnd) {
   try {
     const data = await api(`/api/documents/${doc.id}/text?page=${page}`);
     $('#textModalTitle').textContent = `${doc.filename} · 第 ${data.page} 页`;
-    $('#textMeta').textContent = (Number.isInteger(offsetStart) && Number.isInteger(offsetEnd))
+    $('#textMeta').textContent = isValidOffset(data.text, offsetStart, offsetEnd)
       ? `高亮区间 ${offsetStart}–${offsetEnd}`
       : '未定位到精确区间，展示整页';
     $('#pageText').innerHTML = renderHighlightedText(data.text, offsetStart, offsetEnd);

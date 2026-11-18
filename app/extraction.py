@@ -71,28 +71,30 @@ def _flexible_pattern(text: str) -> str:
     )
 
 
+def _utf16_len(text: str) -> int:
+    """UTF-16 码元长度，与前端 String.length / String.slice 的计数一致。"""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
-    """在页文本中定位 quote 的字符区间 [start, end)，找不到返回 None。"""
+    """在页文本中定位 quote 的区间 [start, end)，按 UTF-16 码元返回；找不到返回 None。"""
     quote = (quote or "").strip().strip("“”\"'")
     if not quote:
         return None
 
     index = page_text.find(quote)
     if index >= 0:
-        return index, index + len(quote)
+        return _utf16_len(page_text[:index]), _utf16_len(page_text[:index + len(quote)])
 
-    pieces = [piece for piece in _ELLIPSIS_RE.split(quote) if piece.strip()]
+    pieces = [_flexible_pattern(piece.strip()) for piece in _ELLIPSIS_RE.split(quote) if piece.strip()]
     if len(pieces) >= 2:
-        first = re.search(_flexible_pattern(pieces[0]), page_text, re.S)
-        last = None
-        for match in re.finditer(_flexible_pattern(pieces[-1]), page_text, re.S):
-            last = match
-        if first and last and first.start() <= last.start():
-            return first.start(), last.end()
+        match = re.compile(".*?".join(pieces), re.S).search(page_text)
+        if match:
+            return _utf16_len(page_text[:match.start()]), _utf16_len(page_text[:match.end()])
 
     match = re.search(_flexible_pattern(quote), page_text, re.S)
     if match:
-        return match.start(), match.end()
+        return _utf16_len(page_text[:match.start()]), _utf16_len(page_text[:match.end()])
     return None
 
 

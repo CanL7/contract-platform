@@ -117,6 +117,11 @@ def test_evidence_and_merge() -> None:
     check("付款合计校验", any("不一致" in warning for warning in warnings), str(warnings))
 
 
+def _utf16_slice(text: str, start: int, end: int) -> str:
+    """按 UTF-16 码元偏移切片，校验后端偏移与前端 String.slice 对齐。"""
+    return text.encode("utf-16-le")[start * 2:end * 2].decode("utf-16-le")
+
+
 def test_locate_quote() -> None:
     page_text = "甲方：某公司\n乙方：另一公司\n合同总价为人民币柒拾贰万元整，分三期支付。"
     target = "合同总价为人民币柒拾贰万元整"
@@ -129,6 +134,19 @@ def test_locate_quote() -> None:
     check("定位空白弹性", flexible is not None and page_text[flexible[0]:flexible[1]] == "某公司\n乙方",
           str(flexible))
     check("定位未命中返回空", locate_quote(page_text, "原文没有这句") is None)
+
+    ellipsis_text = "甲方应支付…中间…乙方开票…结尾…乙方收款。"
+    ellipsis = locate_quote(ellipsis_text, "甲方…乙方")
+    check("省略号最小匹配", ellipsis is not None
+          and _utf16_slice(ellipsis_text, ellipsis[0], ellipsis[1]) == "甲方应支付…中间…乙方",
+          str(ellipsis))
+    check("尾段在前段之前返回空",
+          locate_quote("乙方应开具发票。中间内容。甲方应支付价款。", "甲方…乙方") is None)
+
+    rare = "𠮷𠮷" + target
+    rare_hit = locate_quote(rare, target)
+    check("UTF-16 码元偏移", rare_hit is not None
+          and _utf16_slice(rare, rare_hit[0], rare_hit[1]) == target, str(rare_hit))
 
 
 def test_api() -> None:
