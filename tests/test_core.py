@@ -232,6 +232,8 @@ def test_deploy_files() -> None:
     check("Dockerfile 动态健康检查",
           "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
     check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
+    check("Dockerfile 白名单复制", "COPY . ." not in dockerfile
+          and "COPY app/ ./app/" in dockerfile and "COPY web/ ./web/" in dockerfile)
 
     compose = (ROOT / "docker-compose.yml").read_text("utf-8")
     check("Compose 端口变量化", "${PORT:-8100}:${PORT:-8100}" in compose)
@@ -250,6 +252,9 @@ def test_deploy_files() -> None:
     env_example = (ROOT / ".env.example").read_text("utf-8")
     check("env 示例包含 PORT", "PORT=8100" in env_example)
     check("env 示例 Ollama 默认宿主地址", "host.docker.internal:11434/v1" in env_example)
+    check("env 示例不覆盖本地 Ollama 地址",
+          not any(line.strip().startswith("OLLAMA_BASE_URL=")
+                  for line in env_example.splitlines()))
 
     for script in ("scripts/start.ps1", "scripts/start.sh", "scripts/stop.ps1", "scripts/stop.sh"):
         check(f"脚本存在 {script}", (ROOT / script).exists())
@@ -258,10 +263,15 @@ def test_deploy_files() -> None:
     check("start.ps1 使用容器健康状态", "State.Health.Status" in start_ps)
     check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
     check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
+    check("start.ps1 容器 ID 判空", "$cids.Count -eq 0" in start_ps)
+    check("start.ps1 健康状态判空", "$rawStatus" in start_ps and "$status" in start_ps)
+    check("start.ps1 解析 env 注释", r"\s+#.*$" in start_ps)
 
     start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
     check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
     check("start.sh 不依赖 curl", "curl" not in start_sh)
+    check("start.sh 解析 env 注释", 'port="${port%%#*}"' in start_sh)
+    check("start.sh 校验数据目录属主", "chown -R 1000:1000 data" in start_sh)
 
     stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
     check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)
@@ -278,6 +288,11 @@ def test_deploy_files() -> None:
     check("启动入口校验 PORT", "Invalid PORT" in main_src)
     config_src = (ROOT / "app" / "config.py").read_text("utf-8")
     check("Ollama 地址可配置", "OLLAMA_BASE_URL" in config_src)
+    check("Ollama 地址回退 .env",
+          'os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")' in config_src)
+
+    from app.config import _clean_env_value
+    check("env 值去引号与注释", _clean_env_value('"8100" # note') == "8100")
 
 
 def main() -> int:

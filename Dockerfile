@@ -8,7 +8,10 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY app/ ./app/
+COPY web/ ./web/
+COPY samples/ ./samples/
+COPY config.json ./
 
 RUN useradd --create-home --uid 1000 appuser \
     && mkdir -p /app/data \

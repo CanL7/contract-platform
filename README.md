@@ -93,13 +93,15 @@ bash scripts/start.sh
 
 Ollama 在 Compose 里是独立 profile，默认不启动，避免拉取大模型拖慢首次部署。
 
-默认 `OLLAMA_BASE_URL` 指向宿主机：
+容器内默认 `OLLAMA_BASE_URL` 指向宿主机：
 
 ```text
 http://host.docker.internal:11434/v1
 ```
 
 在 Windows/macOS 上 Docker Desktop 会自动提供该域名；Linux 上 Compose 已配置 `host-gateway`。
+
+本地直接运行 `python -m app.main` 时，默认仍使用 `config.json` 中的 `http://127.0.0.1:11434/v1`。`.env` 中的 `OLLAMA_BASE_URL` 可覆盖它，并支持引号和行尾注释；但 `.env.example` 默认把该行注释掉，避免用容器地址覆盖本地运行。
 
 如果要改用 Compose 里的 Ollama 容器，请在 `.env` 中覆盖：
 

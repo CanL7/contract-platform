@@ -17,6 +17,10 @@ if [ ! -f .env ]; then
 fi
 
 port="$(sed -n 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)"
+port="${port%%#*}"
+port="$(printf '%s' "$port" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+port="${port//\"/}"
+port="${port//\'/}"
 port="${port:-8100}"
 case "$port" in
   ''|*[!0-9]*) echo "Invalid PORT in .env: $port" >&2; exit 1 ;;
@@ -24,6 +28,16 @@ esac
 if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
   echo "PORT out of range (1-65535): $port" >&2
   exit 1
+fi
+
+mkdir -p data
+if [ "$(uname -s)" = "Linux" ] && [ -d data ]; then
+  owner="$(stat -c '%u' data)"
+  if [ "$owner" != "1000" ]; then
+    echo "data/ is owned by UID $owner but container uses UID 1000." >&2
+    echo "Run: sudo chown -R 1000:1000 data" >&2
+    exit 1
+  fi
 fi
 
 docker compose up -d --build

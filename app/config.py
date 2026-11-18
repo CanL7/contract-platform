@@ -21,16 +21,14 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 for directory in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
-CONFIG: dict[str, Any] = json.loads((BASE / "config.json").read_text("utf-8"))
-for _name, _provider in CONFIG["providers"].items():
-    _provider["name"] = _name
-
-_ollama_base = os.environ.get("OLLAMA_BASE_URL")
-if _ollama_base and "ollama" in CONFIG["providers"]:
-    _ollama_base = _ollama_base.rstrip("/")
-    if not _ollama_base.endswith("/v1"):
-        _ollama_base += "/v1"
-    CONFIG["providers"]["ollama"]["baseUrl"] = _ollama_base
+def _clean_env_value(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    value = re.sub(r"\s+#.*$", "", value).strip()
+    if value.startswith("#"):
+        return ""
+    return value.strip("'\"")
 
 
 def load_env(path: Path) -> dict[str, str]:
@@ -40,11 +38,22 @@ def load_env(path: Path) -> dict[str, str]:
     for line in path.read_text("utf-8").splitlines():
         match = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
         if match:
-            values[match.group(1)] = match.group(2).strip("'\"")
+            values[match.group(1)] = _clean_env_value(match.group(2))
     return values
 
 
 FILE_ENV = load_env(BASE / ".env")
+
+CONFIG: dict[str, Any] = json.loads((BASE / "config.json").read_text("utf-8"))
+for _name, _provider in CONFIG["providers"].items():
+    _provider["name"] = _name
+
+_ollama_base = os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")
+if _ollama_base and "ollama" in CONFIG["providers"]:
+    _ollama_base = _ollama_base.rstrip("/")
+    if not _ollama_base.endswith("/v1"):
+        _ollama_base += "/v1"
+    CONFIG["providers"]["ollama"]["baseUrl"] = _ollama_base
 
 
 def settings() -> dict[str, Any]:

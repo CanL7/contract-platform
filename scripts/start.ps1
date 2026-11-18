@@ -26,7 +26,14 @@ function Get-DotEnvValue {
     }
     foreach ($line in Get-Content '.env') {
         if ($line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*(.*?)\s*$')) {
-            return $Matches[1]
+            $value = $Matches[1].Trim() -replace '\s+#.*$', ''
+            $value = $value.Trim()
+            if ($value.Length -ge 2 -and
+                (($value.StartsWith("'") -and $value.EndsWith("'")) -or
+                 ($value.StartsWith('"') -and $value.EndsWith('"')))) {
+                $value = $value.Substring(1, $value.Length - 2)
+            }
+            return $value
         }
     }
     return $Default
@@ -57,19 +64,26 @@ if ($LASTEXITCODE -ne 0) {
     throw 'docker compose up failed.'
 }
 
-$cid = (& $docker compose ps -q app).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $cid) {
+$cidLines = @(& $docker compose ps -q app)
+if ($LASTEXITCODE -ne 0) {
+    throw 'docker compose ps failed.'
+}
+$cids = @($cidLines | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+if ($cids.Count -eq 0) {
     throw 'App container not found after compose up.'
 }
-$cid = ($cid -split "`n")[0].Trim()
+$cid = $cids[0]
 
 Write-Host 'Waiting for container health check...'
 $ready = $false
 for ($i = 0; $i -lt 60; $i++) {
-    $status = (& $docker inspect --format '{{.State.Health.Status}}' $cid 2>$null).Trim()
-    if ($status -eq 'healthy') {
-        $ready = $true
-        break
+    $rawStatus = & $docker inspect --format '{{.State.Health.Status}}' $cid 2>$null
+    if ($LASTEXITCODE -eq 0 -and $rawStatus) {
+        $status = @($rawStatus | ForEach-Object { $_.Trim() } | Where-Object { $_ })[0]
+        if ($status -eq 'healthy') {
+            $ready = $true
+            break
+        }
     }
     Start-Sleep -Seconds 1
 }
