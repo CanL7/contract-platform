@@ -125,7 +125,7 @@ function bindGlobal() {
     setQueueCollapsed(!$('#queuePanel').classList.contains('collapsed'), true);
   });
   $('#clearJobs').addEventListener('click', clearFinishedJobs);
-  setQueueCollapsed(localStorage.getItem('queueCollapsed') === '1');
+  setQueueCollapsed(readStoredCollapsed());
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
@@ -292,6 +292,7 @@ async function loadJobs() {
     );
     state.jobs = jobs;
     state.queueConcurrency = Number(data.concurrency || state.queueConcurrency || 1);
+    syncRunButton();
     renderQueue();
     if (newlySettled.length) {
       await loadDocuments(false);
@@ -362,6 +363,22 @@ function renderQueue() {
   syncRunButton();
 }
 
+function readStoredCollapsed() {
+  try {
+    return localStorage.getItem('queueCollapsed') === '1';
+  } catch (_error) {
+    return false;
+  }
+}
+
+function storeCollapsed(collapsed) {
+  try {
+    localStorage.setItem('queueCollapsed', collapsed ? '1' : '0');
+  } catch (_error) {
+    // 隐私模式下 localStorage 不可用，忽略即可
+  }
+}
+
 function setQueueCollapsed(collapsed, manual = false) {
   const panel = $('#queuePanel');
   const button = $('#queueToggle');
@@ -369,7 +386,7 @@ function setQueueCollapsed(collapsed, manual = false) {
   panel.classList.toggle('collapsed', collapsed);
   button.textContent = collapsed ? '展开' : '收起';
   button.setAttribute('aria-expanded', String(!collapsed));
-  localStorage.setItem('queueCollapsed', collapsed ? '1' : '0');
+  storeCollapsed(collapsed);
   if (manual) state.queueManual = !collapsed;
 }
 
@@ -447,14 +464,16 @@ function renderDetail(doc, extraction) {
   const metricFields = extraction?.fields || {};
   const metricMissing = extraction?.missing || [];
   const metricStats = extraction?.stats || {};
-  const metricTotal = state.fields.length || 0;
-  const metricFilled = Object.keys(metricFields).length;
+  const metricTotal = state.fields.length || 12;
+  const metricFilled = state.fields.length
+    ? state.fields.filter((field) => metricFields[field.key]).length
+    : Object.keys(metricFields).length;
   const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
   const metrics = extraction
     ? `<div class="metric-strip">
         <div class="metric ${metricMissing.length ? 'warn' : 'ok'}">
           <span class="metric-label">字段完整度</span>
-          <strong>${metricFilled}/${metricTotal || '—'}</strong>
+          <strong>${metricFilled}/${metricTotal}</strong>
           <div class="metric-bar"><i style="width:${metricPercent}%"></i></div>
         </div>
         <div class="metric ${metricStats.verified === metricStats.hits ? 'ok' : ''}">
@@ -524,13 +543,13 @@ function renderDetail(doc, extraction) {
   const notes = [];
   const stats = extraction.stats || {};
   const missing = extraction.missing || [];
-  const total = state.fields.length || 12;
+  const total = metricTotal;
   const missingLabels = missing.map((key) => state.fields.find((field) => field.key === key)?.label || key);
   notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
     ${missing.length
-      ? `字段 ${total - missing.length}/${total}，缺失：${esc(missingLabels.join('、'))}`
+      ? `字段 ${metricFilled}/${total}，缺失：${esc(missingLabels.join('、'))}`
       : `字段 ${total}/${total}，全部找到`}
-    <div class="note-bar"><i style="width:${Math.round((total - missing.length) / total * 100)}%"></i></div>
+    <div class="note-bar"><i style="width:${Math.round((metricFilled / total) * 100)}%"></i></div>
   </div>`);
   notes.push(`<div class="note-item ${stats.verified === stats.hits ? 'ok' : ''}"><span class="note-title">回查</span>
     命中 ${stats.hits ?? 0} 条候选，${stats.verified ?? 0} 条通过原文核对。</div>`);

@@ -162,6 +162,8 @@ async def run_extraction(request: Request, document_id: str):
     if queue.active_job(document_id):
         raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
     jobs = queue.enqueue([document_id], body.get("model"), str(body.get("scope") or "general"))
+    if not jobs:
+        raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
     return JSONResponse(status_code=202, content={"ok": True, "job": jobs[0]})
 
 
