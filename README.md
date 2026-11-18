@@ -76,6 +76,7 @@ bash scripts/start.sh
 
 - 健康检查：`http://localhost:<PORT>/api/health`
 - 端口：`.env` 中的 `PORT` 同时决定宿主端口和容器监听端口，默认 `8100`；修改后无需改代码或 Compose 文件
+- `.env` 值支持引号和行尾注释；仅当 `#` 前是空白时才视为注释，引号内的 `#` 会保留
 - 数据目录：宿主机 `./data` 挂载到容器 `/app/data`，SQLite、上传文件、导出文件都在这里，不会丢失
 - 容器以非 root 用户（UID 1000）运行；在 Linux 上如果旧 `data/` 由 root 创建，请先执行 `sudo chown -R 1000:1000 data`
 - API Key：在 `.env` 里填 `DEEPSEEK_API_KEY`；不填则使用本地 Ollama

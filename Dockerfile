@@ -10,7 +10,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app/ ./app/
 COPY web/ ./web/
-COPY samples/ ./samples/
 COPY config.json ./
 
 RUN useradd --create-home --uid 1000 appuser \

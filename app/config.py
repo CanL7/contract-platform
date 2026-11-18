@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from .errors import PlatformError
 
@@ -23,12 +24,28 @@ for directory in (DATA_DIR, UPLOAD_DIR, EXPORT_DIR):
 
 def _clean_env_value(raw: str) -> str:
     value = raw.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
-    value = re.sub(r"\s+#.*$", "", value).strip()
+    if not value:
+        return ""
+    if value[0] in ("'", '"'):
+        closing = value.find(value[0], 1)
+        if closing < 0:
+            return value
+        return value[1:closing]
     if value.startswith("#"):
         return ""
-    return value.strip("'\"")
+    return re.sub(r"\s+#.*$", "", value).strip()
+
+
+def _normalize_ollama_base(value: str) -> str:
+    value = value.strip()
+    parts = urlsplit(value)
+    if not parts.scheme or not parts.netloc:
+        base = value.rstrip("/")
+        return base if base.endswith("/v1") else f"{base}/v1"
+    path = parts.path.rstrip("/")
+    if not path.endswith("/v1"):
+        path = f"{path}/v1" if path else "/v1"
+    return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
 def load_env(path: Path) -> dict[str, str]:
@@ -50,10 +67,7 @@ for _name, _provider in CONFIG["providers"].items():
 
 _ollama_base = os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")
 if _ollama_base and "ollama" in CONFIG["providers"]:
-    _ollama_base = _ollama_base.rstrip("/")
-    if not _ollama_base.endswith("/v1"):
-        _ollama_base += "/v1"
-    CONFIG["providers"]["ollama"]["baseUrl"] = _ollama_base
+    CONFIG["providers"]["ollama"]["baseUrl"] = _normalize_ollama_base(_ollama_base)
 
 
 def settings() -> dict[str, Any]:

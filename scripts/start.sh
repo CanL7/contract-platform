@@ -16,11 +16,37 @@ if [ ! -f .env ]; then
   echo ".env created. Fill DEEPSEEK_API_KEY if needed; leave empty for local Ollama."
 fi
 
+clean_env_value() {
+  local value="$1"
+  value="$(printf '%s' "$value" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+  if [ -z "$value" ]; then
+    printf ''
+    return
+  fi
+  local first="${value:0:1}"
+  if [ "$first" = "'" ] || [ "$first" = '"' ]; then
+    local rest="${value:1}"
+    local closing
+    if [ "$first" = "'" ]; then
+      closing="${rest%%\'*}"
+    else
+      closing="${rest%%\"*}"
+    fi
+    if [ "$closing" = "$rest" ]; then
+      printf '%s' "$value"
+    else
+      printf '%s' "$closing"
+    fi
+    return
+  fi
+  case "$value" in
+    \#*) printf ''; return ;;
+  esac
+  printf '%s' "$value" | sed -E 's/[[:space:]]+#.*$//'
+}
+
 port="$(sed -n 's/^[[:space:]]*PORT[[:space:]]*=[[:space:]]*//p' .env | tail -n 1)"
-port="${port%%#*}"
-port="$(printf '%s' "$port" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
-port="${port//\"/}"
-port="${port//\'/}"
+port="$(clean_env_value "$port")"
 port="${port:-8100}"
 case "$port" in
   ''|*[!0-9]*) echo "Invalid PORT in .env: $port" >&2; exit 1 ;;
@@ -31,11 +57,11 @@ if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
 fi
 
 mkdir -p data
-if [ "$(uname -s)" = "Linux" ] && [ -d data ]; then
-  owner="$(stat -c '%u' data)"
-  if [ "$owner" != "1000" ]; then
-    echo "data/ is owned by UID $owner but container uses UID 1000." >&2
-    echo "Run: sudo chown -R 1000:1000 data" >&2
+if [ "$(uname -s)" = "Linux" ]; then
+  owner="$(stat -c '%u:%g' data 2>/dev/null || echo unknown)"
+  if [ "$owner" != "1000:1000" ] || [ ! -w data ]; then
+    echo "data/ owner=$owner; container uses UID/GID 1000:1000 and needs write access." >&2
+    echo "Run: sudo chown -R 1000:1000 data && chmod u+rwx data" >&2
     exit 1
   fi
 fi

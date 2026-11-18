@@ -26,14 +26,21 @@ function Get-DotEnvValue {
     }
     foreach ($line in Get-Content '.env') {
         if ($line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*(.*?)\s*$')) {
-            $value = $Matches[1].Trim() -replace '\s+#.*$', ''
-            $value = $value.Trim()
-            if ($value.Length -ge 2 -and
-                (($value.StartsWith("'") -and $value.EndsWith("'")) -or
-                 ($value.StartsWith('"') -and $value.EndsWith('"')))) {
-                $value = $value.Substring(1, $value.Length - 2)
+            $value = $Matches[1].Trim()
+            if ($value.Length -gt 0) {
+                $first = $value.Substring(0, 1)
+                if ($first -eq "'" -or $first -eq '"') {
+                    $closing = $value.IndexOf($first, 1)
+                    if ($closing -ge 0) {
+                        return $value.Substring(1, $closing - 1)
+                    }
+                    return $value
+                }
             }
-            return $value
+            if ($value.StartsWith('#')) {
+                return ''
+            }
+            return ($value -replace '\s+#.*$', '').Trim()
         }
     }
     return $Default
@@ -76,16 +83,35 @@ $cid = $cids[0]
 
 Write-Host 'Waiting for container health check...'
 $ready = $false
-for ($i = 0; $i -lt 60; $i++) {
-    $rawStatus = & $docker inspect --format '{{.State.Health.Status}}' $cid 2>$null
-    if ($LASTEXITCODE -eq 0 -and $rawStatus) {
-        $status = @($rawStatus | ForEach-Object { $_.Trim() } | Where-Object { $_ })[0]
-        if ($status -eq 'healthy') {
+$oldNativePreference = $PSNativeCommandUseErrorActionPreference
+$PSNativeCommandUseErrorActionPreference = $false
+try {
+    for ($i = 0; $i -lt 60; $i++) {
+        $rawStatus = ''
+        $inspectCode = 1
+        try {
+            $rawStatus = & $docker inspect --format '{{.State.Health.Status}}' $cid 2>$null
+            $inspectCode = $LASTEXITCODE
+        } catch {
+            $rawStatus = $_.Exception.Message
+            $inspectCode = 1
+        }
+        $rawText = (@($rawStatus) -join ' ').Trim()
+        if ($inspectCode -ne 0) {
+            throw "docker inspect failed (exit=$inspectCode, output='$rawText'). Run: docker inspect $cid"
+        }
+        $statuses = @($rawStatus | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        if ($statuses.Count -eq 0) {
+            throw "docker inspect returned no health status (output='$rawText'). Run: docker inspect $cid"
+        }
+        if ($statuses[0] -eq 'healthy') {
             $ready = $true
             break
         }
+        Start-Sleep -Seconds 1
     }
-    Start-Sleep -Seconds 1
+} finally {
+    $PSNativeCommandUseErrorActionPreference = $oldNativePreference
 }
 if (-not $ready) {
     throw 'Service not healthy within 60s. Run: docker compose logs app'

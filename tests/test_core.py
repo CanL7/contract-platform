@@ -234,6 +234,7 @@ def test_deploy_files() -> None:
     check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
     check("Dockerfile 白名单复制", "COPY . ." not in dockerfile
           and "COPY app/ ./app/" in dockerfile and "COPY web/ ./web/" in dockerfile)
+    check("Dockerfile 不复制 samples", "COPY samples/" not in dockerfile)
 
     compose = (ROOT / "docker-compose.yml").read_text("utf-8")
     check("Compose 端口变量化", "${PORT:-8100}:${PORT:-8100}" in compose)
@@ -264,14 +265,17 @@ def test_deploy_files() -> None:
     check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
     check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
     check("start.ps1 容器 ID 判空", "$cids.Count -eq 0" in start_ps)
-    check("start.ps1 健康状态判空", "$rawStatus" in start_ps and "$status" in start_ps)
-    check("start.ps1 解析 env 注释", r"\s+#.*$" in start_ps)
+    check("start.ps1 健康状态判空", "no health status" in start_ps and "$rawText" in start_ps)
+    check("start.ps1 捕获 inspect 异常", "PSNativeCommandUseErrorActionPreference" in start_ps
+          and "catch" in start_ps)
+    check("start.ps1 引号感知解析", "$value.IndexOf($first, 1)" in start_ps)
 
     start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
     check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
     check("start.sh 不依赖 curl", "curl" not in start_sh)
-    check("start.sh 解析 env 注释", 'port="${port%%#*}"' in start_sh)
-    check("start.sh 校验数据目录属主", "chown -R 1000:1000 data" in start_sh)
+    check("start.sh 引号感知解析", "clean_env_value" in start_sh
+          and 'sed -E' in start_sh)
+    check("start.sh 校验数据目录属主与权限", "'%u:%g'" in start_sh and "[ ! -w data ]" in start_sh)
 
     stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
     check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)
@@ -291,8 +295,15 @@ def test_deploy_files() -> None:
     check("Ollama 地址回退 .env",
           'os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")' in config_src)
 
-    from app.config import _clean_env_value
+    from app.config import _clean_env_value, _normalize_ollama_base
     check("env 值去引号与注释", _clean_env_value('"8100" # note') == "8100")
+    check("env 引号内 # 保留", _clean_env_value('"81 # 00"') == "81 # 00")
+    check("env 单侧引号保留", _clean_env_value("'unmatched") == "'unmatched")
+    check("env 裸 # 保留", _clean_env_value('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL fragment 不追加",
+          _normalize_ollama_base('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL path 正确追加",
+          _normalize_ollama_base('http://host/#frag') == 'http://host/v1#frag')
 
 
 def main() -> int:
