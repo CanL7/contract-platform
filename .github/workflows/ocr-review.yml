@@ -1,0 +1,37 @@
+name: AI PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ocr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Pinned to v1.13.11; ocr_version is pinned separately for reproducibility.
+      - uses: alibaba/open-code-review@0f5a28495aeb9d27388db74c240c56c5c5f5868f
+        with:
+          llm_url: https://api.deepseek.com/v1
+          llm_auth_token: ${{ secrets.DEEPSEEK_API_KEY }}
+          llm_model: deepseek-flash
+          llm_protocol: openai
+          language: Chinese
+          effort: low
+          review_concurrency: '3'
+          background: '合同/卷宗抽取平台：FastAPI + 原生 JS。重点看正确性、边界、并发/阻塞、前端转义与样式选择器。请给出可复现的具体问题。'
+          sticky_summary: 'true'
+          incremental: 'true'
+          checkpoint_range: 'true'
+          route_severity_below: low
+          max_tokens_budget: '400000'
+          ocr_version: '1.13.11'

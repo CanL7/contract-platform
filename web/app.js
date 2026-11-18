@@ -13,7 +13,8 @@ const state = {
   selectedId: null,
   currentDoc: null,
   extraction: null,
-  editingRule: null
+  editingRule: null,
+  historyRuleId: null
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -119,12 +120,19 @@ function bindGlobal() {
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
   $('#textModalClose').addEventListener('click', closeTextModal);
+  $('#historyClose').addEventListener('click', closeHistoryModal);
+  $('#historyCancel').addEventListener('click', closeHistoryModal);
+  $('#queueToggle').addEventListener('click', () => {
+    setQueueCollapsed(!$('#queuePanel').classList.contains('collapsed'), true);
+  });
+  $('#clearJobs').addEventListener('click', clearFinishedJobs);
+  setQueueCollapsed(readStoredCollapsed());
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeTextModal(); }
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeTextModal(); }
   });
 }
 
@@ -255,12 +263,14 @@ async function uploadBatch(files) {
   });
   if (!documentIds.length) return;
   try {
-    await api('/api/jobs', {
+    const queued = await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ documentIds, model })
     });
-    toast(`已加入队列 ${documentIds.length} 项`);
+    toast(queued.skipped
+      ? `已加入队列 ${queued.jobs.length} 项，${queued.skipped} 项已在队列中`
+      : `已加入队列 ${queued.jobs.length} 项`);
     await loadDocuments(false);
     await loadJobs();
   } catch (error) {
@@ -283,6 +293,7 @@ async function loadJobs() {
     );
     state.jobs = jobs;
     state.queueConcurrency = Number(data.concurrency || state.queueConcurrency || 1);
+    syncRunButton();
     renderQueue();
     if (newlySettled.length) {
       await loadDocuments(false);
@@ -302,10 +313,25 @@ function renderQueue() {
   const list = $('#jobList');
   if (!list) return;
   const jobs = state.jobs;
+  $('#queuePanel').classList.toggle('is-empty', jobs.length === 0);
   const done = jobs.filter((job) => SETTLED_STATUS.has(job.status)).length;
   const running = jobs.filter((job) => job.status === 'running').length;
+  const queued = jobs.filter((job) => job.status === 'queued').length;
+  const active = jobs.some((job) => job.status === 'queued' || job.status === 'running');
+  const wasActive = Boolean(state.queueActive);
+  state.queueActive = active;
+  if (active && !wasActive) {
+    state.queueManual = false;
+    if ($('#queuePanel').classList.contains('collapsed')) setQueueCollapsed(false);
+  } else if (!active && jobs.length && !state.queueManual
+    && !$('#queuePanel').classList.contains('collapsed')) {
+    setQueueCollapsed(true);
+  }
+  let stateText = '空闲';
+  if (running) stateText = `${running} 处理中`;
+  else if (queued) stateText = `${queued} 排队`;
   const summary = jobs.length
-    ? `${done}/${jobs.length} 完成 · ${running}/${state.queueConcurrency} 处理中`
+    ? `${done}/${jobs.length} 完成 · ${stateText}`
     : '空闲';
   const width = jobs.length ? `${Math.round(done / jobs.length * 100)}%` : '0%';
   const statusLabel = {
@@ -335,6 +361,63 @@ function renderQueue() {
   list.querySelectorAll('[data-job-act]').forEach((button) => {
     button.addEventListener('click', () => jobAction(button.dataset.jobAct, button.dataset.id));
   });
+  syncRunButton();
+}
+
+function readStoredCollapsed() {
+  try {
+    return localStorage.getItem('queueCollapsed') === '1';
+  } catch (_error) {
+    return false;
+  }
+}
+
+function storeCollapsed(collapsed) {
+  try {
+    localStorage.setItem('queueCollapsed', collapsed ? '1' : '0');
+  } catch (_error) {
+    // 隐私模式下 localStorage 不可用，忽略即可
+  }
+}
+
+function setQueueCollapsed(collapsed, manual = false) {
+  const panel = $('#queuePanel');
+  const button = $('#queueToggle');
+  if (!panel || !button) return;
+  panel.classList.toggle('collapsed', collapsed);
+  button.textContent = collapsed ? '展开' : '收起';
+  button.setAttribute('aria-expanded', String(!collapsed));
+  storeCollapsed(collapsed);
+  if (manual) state.queueManual = !collapsed;
+}
+
+function syncRunButton() {
+  const button = $('#runBtn');
+  if (!button || !state.currentDoc) return;
+  const run = runButtonState(state.currentDoc.id, state.extraction);
+  button.disabled = Boolean(run.active);
+  button.textContent = run.label;
+  button.title = run.active ? '该文档已在队列中' : '';
+}
+
+function runButtonState(docId, extraction) {
+  const active = state.jobs.find((job) =>
+    job.documentId === docId
+    && (job.status === 'queued' || job.status === 'running'));
+  let label = extraction ? '重新抽取' : '开始抽取';
+  if (active) label = active.status === 'running' ? '抽取中…' : '排队中…';
+  return { active, label };
+}
+
+async function clearFinishedJobs() {
+  if (!window.confirm('清空所有已结束的任务记录？')) return;
+  try {
+    const result = await api('/api/jobs', { method: 'DELETE' });
+    await loadJobs();
+    if (result.removed) toast(`已清空 ${result.removed} 条任务记录`);
+  } catch (error) {
+    toast(error.message, 'err');
+  }
 }
 
 async function jobAction(action, jobId) {
@@ -375,16 +458,50 @@ function renderDetail(doc, extraction) {
   if (extraction) {
     facts.push(`<span>抽取于 <span class="num">${fmtDate(extraction.createdAt)}</span></span>`);
     facts.push(`<span>模型 <span class="num">${esc(extraction.modelUsed)}</span></span>`);
-    facts.push(`<span><span class="num">${(extraction.latencyMs / 1000).toFixed(1)}</span> 秒</span>`);
+    facts.push(`<span><span class="num">${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}</span> 秒</span>`);
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
+
+  const metricFields = extraction?.fields || {};
+  const metricMissing = extraction?.missing || [];
+  const metricStats = extraction?.stats || {};
+  const metricTotal = state.fields.length || 12;
+  const metricFilled = state.fields.length
+    ? state.fields.filter((field) => metricFields[field.key]).length
+    : Object.keys(metricFields).length;
+  const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
+  const metrics = extraction
+    ? `<div class="metric-strip">
+        <div class="metric ${metricMissing.length ? 'warn' : 'ok'}">
+          <span class="metric-label">字段完整度</span>
+          <strong>${metricFilled}/${metricTotal}</strong>
+          <div class="metric-bar"><i style="width:${metricPercent}%"></i></div>
+        </div>
+        <div class="metric ${metricStats.verified === metricStats.hits ? 'ok' : ''}">
+          <span class="metric-label">原文回查</span>
+          <strong>${metricStats.verified ?? 0}/${metricStats.hits ?? 0}</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">抽取用时</span>
+          <strong>${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}s</strong>
+        </div>
+        <div class="metric">
+          <span class="metric-label">模型</span>
+          <strong class="metric-model">${esc(extraction.modelUsed)}</strong>
+        </div>
+      </div>`
+    : '';
+
+  const run = runButtonState(doc.id, extraction);
 
   const head = `
     <div class="doc-head">
       <h2>${esc(doc.filename)}</h2>
       <div class="facts">${facts.join('')}</div>
+      ${metrics}
       <div class="doc-actions">
-        <button class="button primary" id="runBtn" type="button">${extraction ? '重新抽取' : '开始抽取'}</button>
+        <button class="button primary" id="runBtn" type="button"
+          ${run.active ? 'disabled' : ''} title="${run.active ? '该文档已在队列中' : ''}">${run.label}</button>
         ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
         ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
         <button class="button ghost" id="deleteBtn" type="button">删除</button>
@@ -432,12 +549,14 @@ function renderDetail(doc, extraction) {
   const notes = [];
   const stats = extraction.stats || {};
   const missing = extraction.missing || [];
-  const total = state.fields.length || 12;
+  const total = metricTotal;
   const missingLabels = missing.map((key) => state.fields.find((field) => field.key === key)?.label || key);
   notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
     ${missing.length
-      ? `字段 ${total - missing.length}/${total}，缺失：${esc(missingLabels.join('、'))}`
-      : `字段 ${total}/${total}，全部找到`}</div>`);
+      ? `字段 ${metricFilled}/${total}，缺失：${esc(missingLabels.join('、'))}`
+      : `字段 ${total}/${total}，全部找到`}
+    <div class="note-bar"><i style="width:${Math.round((metricFilled / total) * 100)}%"></i></div>
+  </div>`);
   notes.push(`<div class="note-item ${stats.verified === stats.hits ? 'ok' : ''}"><span class="note-title">回查</span>
     命中 ${stats.hits ?? 0} 条候选，${stats.verified ?? 0} 条通过原文核对。</div>`);
   if (extraction.fallback) {
@@ -602,7 +721,7 @@ function renderRules() {
   list.innerHTML = state.rules.map((rule) => `
     <div class="rule-row">
       <div>
-        <div class="title">${esc(rule.title)}</div>
+        <div class="title">${esc(rule.title)} <span class="version">v${esc(rule.version || 1)}</span></div>
         <div class="content">${esc(rule.content)}</div>
         <div class="tags">
           <span>${esc(rule.scope || 'general')}</span>
@@ -614,6 +733,7 @@ function renderRules() {
       <div class="priority">${rule.priority}</div>
       <div class="rule-actions">
         <button data-act="toggle" data-id="${esc(rule.id)}" type="button">${rule.status === 'active' ? '停用' : '启用'}</button>
+        <button data-act="history" data-id="${esc(rule.id)}" type="button">历史</button>
         <button data-act="edit" data-id="${esc(rule.id)}" type="button">编辑</button>
         <button data-act="delete" data-id="${esc(rule.id)}" type="button">删除</button>
       </div>
@@ -624,6 +744,7 @@ function renderRules() {
       const rule = state.rules.find((item) => item.id === button.dataset.id);
       if (!rule) return;
       if (button.dataset.act === 'edit') openRuleModal(rule);
+      if (button.dataset.act === 'history') openHistoryModal(rule);
       if (button.dataset.act === 'delete') deleteRule(rule.id);
       if (button.dataset.act === 'toggle') toggleRule(rule);
     });
@@ -671,6 +792,50 @@ function openRuleModal(rule) {
 function closeModal() {
   $('#modal').hidden = true;
   state.editingRule = null;
+}
+
+async function openHistoryModal(rule) {
+  // 记录当前弹窗对应的规则；关闭或切换到别的规则后，旧请求结果直接丢弃，避免竞态覆盖。
+  state.historyRuleId = rule.id;
+  $('#historyTitle').textContent = `规则历史 · ${rule.title}`;
+  const list = $('#historyList');
+  list.innerHTML = '<div class="history-empty">加载中…</div>';
+  $('#historyModal').hidden = false;
+  try {
+    const data = await api(`/api/rules/${encodeURIComponent(rule.id)}/versions`);
+    if (state.historyRuleId !== rule.id) return; // 规则已切换/弹窗已关，丢弃过期响应
+    if (!data.versions || !data.versions.length) {
+      list.innerHTML = '<div class="history-empty">这条规则还没有变更历史，当前是 v1。</div>';
+      return;
+    }
+    list.innerHTML = data.versions.map((version) => {
+      const snapshot = version.snapshot || {};
+      const source = snapshot.source || {};
+      const sourceText = source.note || source.url || '—';
+      return `
+        <div class="history-item">
+          <div class="history-head">
+            <strong>v${esc(version.version)}</strong>
+            <span>${esc(fmtDate(version.changedAt))}</span>
+          </div>
+          <div class="history-note">${esc(version.changeNote || '—')}</div>
+          <div class="history-snapshot">
+            <div>标题：${esc(snapshot.title || '—')}</div>
+            <div>内容：${esc(snapshot.content || '—')}</div>
+            <div>状态：${esc(STATUS_LABEL[snapshot.status] || snapshot.status || '—')} · 优先级：${esc(snapshot.priority ?? 50)} · 范围：${esc(snapshot.scope || 'general')}</div>
+            <div>来源：${esc(sourceText)}</div>
+          </div>
+        </div>`;
+    }).join('');
+  } catch (error) {
+    if (state.historyRuleId !== rule.id) return; // 过期请求的错误也不覆盖当前弹窗
+    list.innerHTML = `<div class="history-empty">加载失败：${esc(error.message)}</div>`;
+  }
+}
+
+function closeHistoryModal() {
+  $('#historyModal').hidden = true;
+  state.historyRuleId = null; // 关闭即作废旧请求，重开时不会拿到上一规则的残留结果
 }
 
 async function saveRule() {
@@ -726,7 +891,12 @@ async function importRules() {
       })
     });
     $('#importText').value = '';
-    showNotice('#ruleNotice', '', `已导入 ${result.count} 条草稿，确认后启用`);
+    const skipped = result.skipped?.length || 0;
+    const conflicts = result.conflicts?.length || 0;
+    let message = `已导入 ${result.count} 条草稿，确认后启用`;
+    if (skipped) message += `；跳过重复 ${skipped} 条`;
+    if (conflicts) message += `；疑似冲突 ${conflicts} 条`;
+    showNotice('#ruleNotice', '', message);
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
