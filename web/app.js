@@ -14,7 +14,8 @@ const state = {
   currentDoc: null,
   extraction: null,
   editingRule: null,
-  historyRuleId: null
+  historyRuleId: null,
+  candidates: []
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -129,9 +130,13 @@ function bindGlobal() {
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
+  $('#docSplitBtn').addEventListener('click', splitDocument);
+  $('#candidateClose').addEventListener('click', closeCandidateModal);
+  $('#candidateCancel').addEventListener('click', closeCandidateModal);
+  $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); }
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeCandidateModal(); }
   });
 }
 
@@ -850,6 +855,116 @@ async function importRules() {
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+// ---- #21 文档导入：拆条 → 候选确认 → 入库 ----
+async function splitDocument() {
+  const text = $('#docImportText').value.trim();
+  if (!text) {
+    showNotice('#ruleNotice', 'err', '请先粘贴要导入的规范文档');
+    return;
+  }
+  const note = $('#docImportSource').value.trim();
+  const source = note ? { type: 'import', note } : { type: 'import', note: '文档导入' };
+  $('#docSplitBtn').disabled = true;
+  $('#docSplitBtn').textContent = '拆条中…';
+  try {
+    const result = await api('/api/rules/split', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, source })
+    });
+    state.candidates = result.candidates || [];
+    if (!state.candidates.length) {
+      showNotice('#ruleNotice', 'err', '没有拆出可用规则，请检查文档内容');
+      return;
+    }
+    $('#candidateTitle').textContent = `拆条候选 · ${state.candidates.length} 条`;
+    const hint = result.method === 'fallback'
+      ? `模型拆条不可用，已按段落切分。${result.warning || ''}`
+      : '勾选要入库的规则，内容可直接修改。';
+    $('#candidateHint').textContent = hint;
+    renderCandidates();
+    $('#candidateModal').hidden = false;
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  } finally {
+    $('#docSplitBtn').disabled = false;
+    $('#docSplitBtn').textContent = '拆成候选';
+  }
+}
+
+function renderCandidates() {
+  const list = $('#candidateList');
+  list.innerHTML = state.candidates.map((c, i) => `
+    <div class="candidate-item" data-index="${i}">
+      <label class="candidate-check">
+        <input type="checkbox" class="candidate-pick" data-index="${i}" checked />
+        <span class="candidate-no">#${i + 1}</span>
+      </label>
+      <div class="candidate-body">
+        <input class="text candidate-title" data-index="${i}" value="${esc(c.title || '')}" placeholder="标题" />
+        <textarea class="candidate-content" data-index="${i}" rows="2" placeholder="规则内容">${esc(c.content || '')}</textarea>
+        <div class="candidate-meta">
+          <span>范围：${esc(c.scope || 'general')}</span>
+          <span>字段：${esc((c.fields || []).join('、') || '—')}</span>
+          <span>置信度：${esc(c.confidence ?? '—')}</span>
+          <span>来源：${esc(c.source?.note || c.source?.url || '—')}</span>
+        </div>
+      </div>
+    </div>`).join('');
+}
+
+function closeCandidateModal() {
+  $('#candidateModal').hidden = true;
+}
+
+async function confirmCandidates() {
+  const picked = $$('.candidate-pick').filter((box) => box.checked);
+  if (!picked.length) {
+    showNotice('#ruleNotice', 'err', '请至少勾选一条候选');
+    return;
+  }
+  // 用 DOM 里的当前值（允许用户在弹窗里改过内容）
+  const chosen = picked.map((box) => {
+    const i = Number(box.dataset.index);
+    const title = $(`.candidate-title[data-index="${i}"]`).value.trim();
+    const content = $(`.candidate-content[data-index="${i}"]`).value.trim();
+    return { title, content };
+  }).filter((c) => c.content.length >= 4);
+  if (!chosen.length) {
+    showNotice('#ruleNotice', 'err', '勾选的规则内容太短（至少 4 个字）');
+    return;
+  }
+  const sourceNote = $('#docImportSource').value.trim() || '文档导入';
+  // 用空行拼接，复用现有 import 接口（整批共用来源，符合"每条带来源"）
+  const text = chosen.map((c) => c.content).join('\n\n');
+  $('#candidateConfirm').disabled = true;
+  $('#candidateConfirm').textContent = '入库中…';
+  try {
+    const result = await api('/api/rules/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text,
+        scope: 'general',
+        fields: [],
+        source: { type: 'import', note: sourceNote }
+      })
+    });
+    const skipped = result.skipped?.length || 0;
+    let message = `已从文档导入 ${result.count} 条草稿`;
+    if (skipped) message += `；跳过重复 ${skipped} 条`;
+    showNotice('#ruleNotice', '', message);
+    closeCandidateModal();
+    $('#docImportText').value = '';
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  } finally {
+    $('#candidateConfirm').disabled = false;
+    $('#candidateConfirm').textContent = '确认入库';
   }
 }
 

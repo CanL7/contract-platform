@@ -339,6 +339,20 @@ async def list_rule_versions(rule_id: str):
     return {"versions": rule_history.list_versions(rule_id)}
 
 
+@app.post("/api/rules/split")
+async def split_rules(request: Request):
+    """#21 文档导入：把规范文档拆成规则候选，仅预览不入库。"""
+    body = await read_json(request)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise PlatformError(400, "invalid_text", "text 不能为空")
+    return rule_engine.split_candidates(
+        text,
+        body.get("source") or {"type": "import", "note": "文档导入"},
+        body.get("model"),
+    )
+
+
 @app.post("/api/rules/import")
 async def import_rules(request: Request):
     body = await read_json(request)
