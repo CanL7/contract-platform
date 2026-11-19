@@ -191,6 +191,22 @@ docker compose exec ollama ollama pull qwen3:8b-8k
 
 覆盖规则 CRUD/检索、PDF/DOCX/TXT 解析、扫描件报错、分块、证据回查、合并校验、上传与接口，以及批量队列的入队、成功、失败重试、取消与启动恢复。
 
+### 评测基线
+
+`tests/evaluate.py` 跑 `tests/eval/cases.json` 里的标注用例，输出字段准确率、引用校验通过率与证据定位率：
+
+```bash
+python tests/evaluate.py                                    # 全量，报告写到 reports/
+python tests/evaluate.py --case payment-table               # 只跑单条
+python tests/evaluate.py --baseline reports/baseline.json    # 与基线对比
+python tests/evaluate.py --check-labels                     # 只校验标注是否真的出现在原文里
+```
+
+- 标注格式：每个字段给一组必须全部命中的片段，比较前统一 NFKC 并去空白
+- `absent` 里的字段必须留空，凭空补全同样算错
+- 扫描件用例记为 `skipped`，等 #13 接入 OCR 后再计入准确率
+- 脚本会真实调用模型，不在 CI 中运行；`reports/baseline.md` 为当前基线
+
 ## 限制
 
 - 扫描件 / 图片合同暂未接入 OCR，会返回 `scanned_pdf_unsupported`

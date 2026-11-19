@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "purchase-pdf",
+      "file": "samples/purchase_sample.pdf",
+      "kind": "pdf",
+      "note": "双页采购合同，正文完整",
+      "fields": {
+        "contract_title": ["采购合同"],
+        "party_a": ["重庆智远科技有限公司"],
+        "party_b": ["成都云图电子有限公司"],
+        "subject": ["YT-6800", "120台"],
+        "amount": ["720,000.00"],
+        "payment": ["216,000.00", "432,000.00", "72,000.00"],
+        "term": ["2026年12月20日"],
+        "breach": ["0.5‰"],
+        "termination": ["解除"],
+        "dispute": ["重庆仲裁委员会"],
+        "effective": ["签字", "生效"],
+        "signed_date": ["2026年11月2日"]
+      }
+    },
+    {
+      "id": "payment-table",
+      "file": "samples/payment_table_sample.pdf",
+      "kind": "pdf-table",
+      "note": "仅一页，主体信息在表格里",
+      "fields": {
+        "contract_title": ["采购合同"],
+        "amount": ["720,000.00"],
+        "payment": ["216,000.00", "432,000.00", "72,000.00"]
+      },
+      "absent": ["party_a", "party_b", "signed_date", "breach", "dispute", "termination"]
+    },
+    {
+      "id": "purchase-docx",
+      "file": "samples/purchase_sample.docx",
+      "kind": "docx",
+      "note": "与 purchase-pdf 同源，用于验证 DOCX 解析一致性",
+      "fields": {
+        "contract_title": ["采购合同"],
+        "party_a": ["重庆智远科技有限公司"],
+        "party_b": ["成都云图电子有限公司"],
+        "amount": ["720,000.00"],
+        "payment": ["216,000.00", "432,000.00", "72,000.00"],
+        "signed_date": ["2026年11月2日"]
+      }
+    },
+    {
+      "id": "service-txt",
+      "file": "samples/service_contract_long.txt",
+      "kind": "txt",
+      "note": "长文本技术服务合同，多分期付款",
+      "fields": {
+        "contract_title": ["技术服务合同"],
+        "party_a": ["重庆智远科技有限公司"],
+        "party_b": ["四川宏信软件有限公司"],
+        "subject": ["边缘设备管理平台"],
+        "amount": ["1,280,000.00"],
+        "payment": ["384,000.00", "512,000.00", "320,000.00", "64,000.00"],
+        "term": ["2027年6月30日"],
+        "breach": ["0.3‰"],
+        "termination": ["解除"],
+        "dispute": ["成都仲裁委员会"],
+        "effective": ["签字", "生效"],
+        "signed_date": ["2026年11月3日"]
+      }
+    },
+    {
+      "id": "lease-filled",
+      "file": "tests/eval/docs/lease_sample.docx",
+      "kind": "docx-filled",
+      "note": "按 GF—2000—0602 房屋租赁示范文本结构填充参数",
+      "fields": {
+        "contract_title": ["房屋租赁合同"],
+        "party_a": ["张伟"],
+        "party_b": ["重庆智远科技有限公司"],
+        "subject": ["重庆市沙坪坝区大学城景苑路18号A栋1203室"],
+        "amount": ["54,000.00"],
+        "payment": ["13,500.00"],
+        "term": ["2026年12月1日", "2027年11月30日"],
+        "breach": ["0.05%"],
+        "termination": ["解除"],
+        "dispute": ["重庆仲裁委员会"],
+        "effective": ["签字", "生效"],
+        "signed_date": ["2026年11月20日"]
+      }
+    },
+    {
+      "id": "furniture-filled",
+      "file": "tests/eval/docs/furniture_sample.docx",
+      "kind": "docx-filled",
+      "note": "按 GF—2000—0105 家具买卖示范文本结构填充参数，含价目表",
+      "fields": {
+        "contract_title": ["家具买卖合同"],
+        "party_a": ["重庆智远科技有限公司"],
+        "party_b": ["成都云图家具有限公司"],
+        "subject": ["办公工位桌", "人体工学椅"],
+        "amount": ["186,000.00"],
+        "payment": ["55,800.00", "130,200.00"],
+        "term": ["2026年12月15日"],
+        "breach": ["0.5‰"],
+        "termination": ["解除"],
+        "dispute": ["重庆市沙坪坝区人民法院"],
+        "effective": ["签字", "生效"],
+        "signed_date": ["2026年11月21日"]
+      }
+    },
+    {
+      "id": "scanned-pdf",
+      "file": "samples/scanned_like.pdf",
+      "kind": "pdf-scan",
+      "note": "扫描件，当前版本应给出 422 scanned_pdf_unsupported，等 issue #13 接入 OCR",
+      "expect_parse_error": true,
+      "fields": {}
+    }
+  ]
+}
