@@ -34,8 +34,10 @@ def _split_table_block(text: str) -> list[tuple[str, str]]:
             segments.append(("text", remaining[:start]))
         end = remaining.find(TABLE_END, start)
         if end == -1:
-            # 标记未闭合，按普通文本处理剩余部分
-            segments.append(("text", remaining[start:]))
+            # 标记未闭合，降级为普通文本并剥离残留的表格标记，避免字面量污染 chunk
+            tail = remaining[start:].replace(TABLE_START, "").replace(TABLE_END, "")
+            if tail.strip():
+                segments.append(("text", tail))
             break
         table_body = remaining[start + len(TABLE_START):end].strip()
         if table_body:
