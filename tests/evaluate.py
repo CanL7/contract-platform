@@ -109,19 +109,31 @@ def run_case(case: dict, model_alias: str | None, extractor_factory) -> CaseResu
         result.elapsed = time.time() - started
         return result
 
-    chunks = split_pages(
-        parsed.pages,
-        int(CONFIG["chunkChars"]),
-        int(CONFIG["chunkOverlap"]),
-        int(CONFIG["maxChunks"]),
-    )
-    pages_by_number = {page.number: page.text for page in parsed.pages}
-    extractor = extractor_factory(pages_by_number)
+    try:
+        chunks = split_pages(
+            parsed.pages,
+            int(CONFIG["chunkChars"]),
+            int(CONFIG["chunkOverlap"]),
+            int(CONFIG["maxChunks"]),
+        )
+        pages_by_number = {page.number: page.text for page in parsed.pages}
+        extractor = extractor_factory(pages_by_number)
 
-    hits: list[dict] = []
-    for chunk in chunks:
-        rules = rule_engine.search(chunk.text, scope="general", limit=int(CONFIG["rulesPerChunk"]))
-        hits.extend(extractor.extract_chunk(chunk, rules))
+        hits: list[dict] = []
+        for chunk in chunks:
+            rules = rule_engine.search(chunk.text, scope="general", limit=int(CONFIG["rulesPerChunk"]))
+            hits.extend(extractor.extract_chunk(chunk, rules))
+    except PlatformError as exc:
+        # 单条用例失败不能中断整轮评测，否则前面的结果和报告都会丢
+        result.status = "extract_error"
+        result.error = f"{exc.code}: {exc.message}"
+        result.elapsed = time.time() - started
+        return result
+    except Exception as exc:  # noqa: BLE001 - 评测要跑完全部用例
+        result.status = "error"
+        result.error = f"{type(exc).__name__}: {str(exc)[:200]}"
+        result.elapsed = time.time() - started
+        return result
 
     result.hits = len(hits)
     result.verified = sum(1 for hit in hits if hit["verified"])
@@ -286,7 +298,11 @@ def main() -> int:
                 print(f"[OK] {case['id']}")
         return 1 if failed else 0
 
-    choice = resolve_model(args.model)
+    try:
+        choice = resolve_model(args.model)
+    except PlatformError as exc:
+        print(f"模型配置错误：{exc.code} {exc.message}")
+        return 2
 
     def extractor_factory(pages):
         return Extractor(build_llm(choice, int(CONFIG["maxTokens"])), pages)
