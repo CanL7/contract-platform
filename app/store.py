@@ -246,7 +246,7 @@ def get_extraction(extraction_id: str) -> dict[str, Any] | None:
 def list_extractions(document_id: str) -> list[dict[str, Any]]:
     with db() as connection:
         rows = connection.execute(
-            "SELECT * FROM extractions WHERE document_id = ? ORDER BY created_at DESC",
+            "SELECT * FROM extractions WHERE document_id = ? ORDER BY created_at DESC, rowid DESC",
             (document_id,),
         ).fetchall()
     return [_extraction(row) for row in rows]
