@@ -103,7 +103,8 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
             # 单行就超过上限：先 flush 已有片段，再对该行切分，
             # 避免产出仍超限的 chunk（例如解析器把整张表压成一行的情况）。
             # 优先在列分隔符「 | 」处断开，尽量不把一条记录劈成两半；
-            # 找不到分隔符再退化为按 chunk_chars 硬切。
+            # 找不到分隔符说明这是超长文本行，直接交给 splitter（自带 overlap），
+            # 避免手写硬切造成丢字符或窗口间无重叠。
             if len(line) > chunk_chars:
                 if piece:
                     chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
@@ -118,12 +119,18 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
                         if cut != -1 and cut > start:
                             end = cut
                             cut_at_sep = True
-                    seg = line[start:end].strip()
-                    if seg:
-                        chunks.append(Chunk(len(chunks), page_number, page_number, seg))
-                    # 只有真的在分隔符处断开，才额外跳过分隔符本身；
-                    # 硬切（未找到分隔符）时直接推进到窗口末尾，避免丢字符。
-                    start = end + (len(sep) if cut_at_sep else 0)
+                    if cut_at_sep:
+                        seg = line[start:end].strip()
+                        if seg:
+                            chunks.append(Chunk(len(chunks), page_number, page_number, seg))
+                        start = end + len(sep)
+                    else:
+                        # 无列分隔符：整行作为一段长文本交给 splitter 切分（带 overlap）
+                        for piece_text in splitter.split_text(line[start:]):
+                            piece_text = piece_text.strip()
+                            if piece_text:
+                                chunks.append(Chunk(len(chunks), page_number, page_number, piece_text))
+                        break
                 continue
             if piece and piece_chars + len(line) + 1 > chunk_chars:
                 chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
