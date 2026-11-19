@@ -189,6 +189,128 @@ def test_stage2_api() -> None:
               and len(imported2["conflicts"]) == 1, str(imported2))
 
 
+class _FakeMessage:
+    def __init__(self, content: str) -> None:
+        self.content = content
+
+
+class _FakeLLM:
+    """可注入的假模型，模拟 JSON mode 调用，不真连 7b。"""
+
+    def __init__(self, content: str) -> None:
+        self.content = content
+
+    def bind(self, **_kwargs):
+        return self
+
+    def invoke(self, _messages):
+        return _FakeMessage(self.content)
+
+
+def test_split_candidates() -> None:
+    """#21 文档导入拆条：正常 JSON、字段过滤、来源保留、畸形降级。"""
+    doc = ("违约金比例必须照抄原文不得换算。\n付款节点必须逐条列出比例与触发条件。")
+    source = {"note": "采购规范 v2"}
+
+    good_json = (
+        '{"candidates":['
+        '{"title":"违约金照抄","content":"违约金比例必须照抄原文不得换算。",'
+        '"scope":"procurement","fields":["breach","not_a_field"],"confidence":0.92},'
+        '{"content":"付款节点必须逐条列出比例与触发条件。","fields":["payment"]}'
+        ']}'
+    )
+    result = rules.split_candidates(doc, source, llm=_FakeLLM(good_json))
+    check("拆条走LLM路径", result["method"] == "llm", result["method"])
+    check("拆出2条候选", len(result["candidates"]) == 2, str(len(result["candidates"])))
+    first = result["candidates"][0]
+    check("候选标题保留", first["title"] == "违约金照抄", first["title"])
+    check("候选范围合法", first["scope"] == "procurement", first["scope"])
+    check("非法字段被过滤", first["fields"] == ["breach"], str(first["fields"]))
+    check("置信度保留", first["confidence"] == 0.92, str(first["confidence"]))
+    check("每条候选带来源", all(c["source"].get("note") == "采购规范 v2" and
+                             c["source"].get("type") == "import"
+                             for c in result["candidates"]), str(result["candidates"][0]["source"]))
+    check("默认标题取内容前24字", result["candidates"][1]["title"].startswith("付款节点"),
+          result["candidates"][1]["title"])
+
+    # 模型输出非 JSON → 降级按段落切分，不抛异常，仍带来源
+    degraded = rules.split_candidates(doc, source, llm=_FakeLLM("抱歉，我无法处理"))
+    check("畸形输出降级", degraded["method"] == "fallback", degraded["method"])
+    check("降级仍拆出候选", len(degraded["candidates"]) >= 2, str(len(degraded["candidates"])))
+    check("降级候选也带来源", all(c["source"].get("type") == "import"
+                              for c in degraded["candidates"]))
+
+    # 本地小模型输出重复 candidates 键（一次一条）→ 合并去重，不能只留最后一条
+    dup_keys_json = (
+        '{"candidates":[{"content":"合同金额必须逐字照抄原文。","fields":["amount"]}],'
+        '"candidates":[{"content":"违约金比例必须按原文记载。","fields":["breach"]}],'
+        '"candidates":[{"content":"付款节点必须逐条列出。","fields":["payment"]}]}'
+    )
+    merged = rules.split_candidates(doc, source, llm=_FakeLLM(dup_keys_json))
+    check("重复键合并走LLM", merged["method"] == "llm", merged["method"])
+    check("重复键合并出3条", len(merged["candidates"]) == 3, str(len(merged["candidates"])))
+    check("重复键合并内容不重复",
+          len({c["content"] for c in merged["candidates"]}) == 3,
+          str([c["content"] for c in merged["candidates"]]))
+
+    # 模型把 fields 输出成数字/字符串时，不能抛 TypeError 拖累整批降级
+    bad_fields_json = (
+        '{"candidates":['
+        '{"content":"合同金额必须逐字照抄原文。","fields":1},'
+        '{"content":"违约金比例必须按原文记载。","fields":"amount"}'
+        ']}'
+    )
+    tolerant = rules.split_candidates(doc, source, llm=_FakeLLM(bad_fields_json))
+    check("fields非列表仍走LLM", tolerant["method"] == "llm", tolerant["method"])
+    check("fields非列表按空数组", all(c["fields"] == [] for c in tolerant["candidates"]),
+          str([c["fields"] for c in tolerant["candidates"]]))
+
+    # 逐条 create 保留用户编辑的标题与 LLM 给出的 scope/fields/source
+    kept = rules.create({
+        "title": "付款节点", "content": "付款节点必须逐条列出比例与触发条件。",
+        "scope": "service", "fields": ["payment"],
+        "source": {"type": "import", "note": "采购规范 v2"}, "status": "draft",
+    })
+    check("create保留编辑标题", kept["title"] == "付款节点", kept["title"])
+    check("create保留scope", kept["scope"] == "service", kept["scope"])
+    check("create保留fields", kept["fields"] == ["payment"], str(kept["fields"]))
+    check("create保留来源", kept["source"].get("note") == "采购规范 v2", str(kept["source"]))
+
+    # 空文档报错
+    try:
+        rules.split_candidates("", source, llm=_FakeLLM(good_json))
+        check("空文档报错", False)
+    except Exception:
+        check("空文档报错", True)
+
+
+def test_split_api() -> None:
+    """#21 split 接口：调 mock 拆条、返回候选；空文本 400。"""
+    good_json = '{"candidates":[{"content":"争议解决必须写明管辖法院。","fields":["dispute"]}]}'
+    original = rules.split_candidates
+    rules.split_candidates = lambda text, source=None, model=None: original(
+        text, source, model, llm=_FakeLLM(good_json))
+    try:
+        with TestClient(app) as client:
+            resp = client.post("/api/rules/split", json={
+                "text": "争议解决必须写明管辖法院。", "source": {"note": "规范A"}
+            })
+            check("split接口200", resp.status_code == 200, str(resp.status_code))
+            data = resp.json()
+            check("split返回候选", len(data["candidates"]) == 1, str(data))
+            check("split候选带来源", data["candidates"][0]["source"]["note"] == "规范A")
+            check("split空文本400",
+                  client.post("/api/rules/split", json={"text": ""}).status_code == 400)
+            # 候选确认后经 import 入库，来源保留
+            imported = client.post("/api/rules/import", json={
+                "text": "争议解决必须写明管辖法院。",
+                "source": {"type": "import", "note": "规范A"}
+            }).json()
+            check("候选确认入库", imported["count"] >= 1, str(imported)[:120])
+    finally:
+        rules.split_candidates = original
+
+
 def cleanup() -> None:
     try:
         os.unlink(_tmp.name)
@@ -204,6 +326,8 @@ if __name__ == "__main__":
     test_conflict_detect()
     test_version_max_and_unique()
     test_stage2_api()
+    test_split_candidates()
+    test_split_api()
     cleanup()
     if failures:
         print(f"FAILED: {len(failures)} 项 - {', '.join(failures)}")

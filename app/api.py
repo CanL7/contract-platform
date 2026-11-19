@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -404,6 +405,22 @@ async def list_rule_versions(rule_id: str):
     if not store.get_rule(rule_id):
         raise PlatformError(404, "rule_not_found", "规则不存在")
     return {"versions": rule_history.list_versions(rule_id)}
+
+
+@app.post("/api/rules/split")
+async def split_rules(request: Request):
+    """#21 文档导入：把规范文档拆成规则候选，仅预览不入库。"""
+    body = await read_json(request)
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise PlatformError(400, "invalid_text", "text 不能为空")
+    # 模型调用是阻塞式同步客户端（timeout 可达 240s），放线程池执行以免卡住事件循环
+    return await run_in_threadpool(
+        rule_engine.split_candidates,
+        text,
+        body.get("source") or {"type": "import", "note": "文档导入"},
+        body.get("model"),
+    )
 
 
 @app.post("/api/rules/import")
