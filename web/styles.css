@@ -883,6 +883,23 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
   line-height: 1.8;
 }
 
+/* #21 文档导入：拆条候选确认 */
+.modal-card.wide { width: min(760px, 94vw); }
+.candidate-list { display: flex; flex-direction: column; gap: 10px; max-height: 56vh; overflow-y: auto; }
+.candidate-item {
+  display: flex;
+  gap: 12px;
+  padding: 12px;
+  background: var(--paper);
+  border: 1px solid var(--rule);
+}
+.candidate-check { display: flex; flex-direction: column; align-items: center; gap: 6px; flex: none; }
+.candidate-no { font-family: var(--num); font-size: 11px; color: var(--ink-faint); }
+.candidate-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.candidate-title { width: 100%; }
+.candidate-content { width: 100%; resize: vertical; }
+.candidate-meta { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--ink-faint); }
+
 /* 响应式 */
 @media (max-width: 1080px) {
   .result-layout { grid-template-columns: 1fr; }

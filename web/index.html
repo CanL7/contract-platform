@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261119c" />
+<link rel="stylesheet" href="/styles.css?v=20261119d" />
 </head>
 <body>
 <header class="masthead">
@@ -99,6 +99,13 @@
           <button class="button small" id="importBtn" type="button">拆条导入</button>
         </section>
         <section class="aside-block">
+          <h2>文档导入</h2>
+          <p>贴入整段规范文档，自动拆成规则候选，确认后入库（每条保留来源）。</p>
+          <textarea id="docImportText" rows="5" placeholder="粘贴采购/服务规范文档，例如：&#10;违约金比例必须照抄原文，不得换算。&#10;付款节点必须逐条列出比例与触发条件。"></textarea>
+          <input id="docImportSource" class="text" placeholder="来源：法规名称或文档名" />
+          <button class="button small" id="docSplitBtn" type="button">拆成候选</button>
+        </section>
+        <section class="aside-block">
           <h2>命中测试</h2>
           <p>粘贴一段条款，看抽取时会命中哪些规则。</p>
           <textarea id="searchText" rows="3" placeholder="乙方逾期交付的，每逾期一日按合同总价的 0.5‰ 支付违约金。"></textarea>
@@ -188,6 +195,22 @@
   </div>
 </div>
 
-<script src="/app.js?v=20261119c"></script>
+<div id="candidateModal" class="modal" hidden>
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2 id="candidateTitle">拆条候选</h2>
+      <button class="icon-btn" id="candidateClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" id="candidateHint">勾选要入库的规则，内容可直接修改。</p>
+      <div id="candidateList" class="candidate-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="button ghost" id="candidateCancel" type="button">取消</button>
+      <button class="button primary" id="candidateConfirm" type="button">确认入库</button>
+    </div>
+  </div>
+</div>
+<script src="/app.js?v=20261119d"></script>
 </body>
 </html>

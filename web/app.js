@@ -14,7 +14,8 @@ const state = {
   currentDoc: null,
   extraction: null,
   editingRule: null,
-  historyRuleId: null
+  historyRuleId: null,
+  candidates: []
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -130,9 +131,13 @@ function bindGlobal() {
   $('#newRuleBtn').addEventListener('click', () => openRuleModal(null));
   $('#ruleStatusFilter').addEventListener('change', loadRules);
   $('#importBtn').addEventListener('click', importRules);
+  $('#docSplitBtn').addEventListener('click', splitDocument);
+  $('#candidateClose').addEventListener('click', closeCandidateModal);
+  $('#candidateCancel').addEventListener('click', closeCandidateModal);
+  $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeTextModal(); }
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeTextModal(); closeCandidateModal(); }
   });
 }
 
@@ -938,6 +943,152 @@ async function importRules() {
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
+  }
+}
+
+// ---- #21 文档导入：拆条 → 候选确认 → 入库 ----
+async function splitDocument() {
+  const text = $('#docImportText').value.trim();
+  if (!text) {
+    showNotice('#ruleNotice', 'err', '请先粘贴要导入的规范文档');
+    return;
+  }
+  const note = $('#docImportSource').value.trim();
+  const source = note ? { type: 'import', note } : { type: 'import', note: '文档导入' };
+  $('#docSplitBtn').disabled = true;
+  $('#docSplitBtn').textContent = '拆条中…';
+  try {
+    const result = await api('/api/rules/split', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, source })
+    });
+    state.candidates = result.candidates || [];
+    if (!state.candidates.length) {
+      showNotice('#ruleNotice', 'err', '没有拆出可用规则，请检查文档内容');
+      return;
+    }
+    $('#candidateTitle').textContent = `拆条候选 · ${state.candidates.length} 条`;
+    const hint = result.method === 'fallback'
+      ? `模型拆条不可用，已按段落切分。${result.warning || ''}`
+      : '勾选要入库的规则，内容可直接修改。';
+    $('#candidateHint').textContent = hint;
+    renderCandidates();
+    $('#candidateModal').hidden = false;
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  } finally {
+    $('#docSplitBtn').disabled = false;
+    $('#docSplitBtn').textContent = '拆成候选';
+  }
+}
+
+function renderCandidates() {
+  const list = $('#candidateList');
+  list.innerHTML = state.candidates.map((c, i) => `
+    <div class="candidate-item" data-index="${i}">
+      <label class="candidate-check">
+        <input type="checkbox" class="candidate-pick" data-index="${i}" checked />
+        <span class="candidate-no">#${i + 1}</span>
+      </label>
+      <div class="candidate-body">
+        <input class="text candidate-title" data-index="${i}" value="${esc(c.title || '')}" placeholder="标题" />
+        <textarea class="candidate-content" data-index="${i}" rows="2" placeholder="规则内容"></textarea>
+        <div class="candidate-meta">
+          <span>范围：${esc(c.scope || 'general')}</span>
+          <span>字段：${esc((c.fields || []).join('、') || '—')}</span>
+          <span>置信度：${esc(c.confidence ?? '—')}</span>
+          <span>来源：${esc(c.source?.note || c.source?.url || '—')}</span>
+        </div>
+      </div>
+    </div>`).join('');
+  // textarea 用 DOM value 赋值：保留 & < > 等原文，又不会被内容里的 </textarea> 破坏结构
+  state.candidates.forEach((c, i) => {
+    const node = $(`.candidate-content[data-index="${i}"]`);
+    if (node) node.value = c.content || '';
+  });
+}
+
+function closeCandidateModal() {
+  $('#candidateModal').hidden = true;
+}
+
+async function confirmCandidates() {
+  const picked = $$('.candidate-pick').filter((box) => box.checked);
+  if (!picked.length) {
+    showNotice('#ruleNotice', 'err', '请至少勾选一条候选');
+    return;
+  }
+  // 用 DOM 里的当前值（允许用户在弹窗里改过内容），并带上候选的 scope/fields
+  const chosen = picked.map((box) => {
+    const i = Number(box.dataset.index);
+    const candidate = state.candidates[i] || {};
+    const title = $(`.candidate-title[data-index="${i}"]`).value.trim();
+    const content = $(`.candidate-content[data-index="${i}"]`).value.trim();
+    return {
+      index: i,  // 保留原始索引，便于按成功/失败定位候选
+      title,
+      content,
+      scope: candidate.scope || 'general',
+      fields: candidate.fields || [],
+      source: candidate.source || {}
+    };
+  }).filter((c) => c.content.length >= 6);  // 与后端 import/create 的 >= 6 阈值对齐
+  if (!chosen.length) {
+    showNotice('#ruleNotice', 'err', '勾选的规则内容太短（至少 6 个字）');
+    return;
+  }
+  const sourceNote = $('#docImportSource').value.trim() || '文档导入';
+  $('#candidateConfirm').disabled = true;
+  $('#candidateConfirm').textContent = '入库中…';
+  try {
+    // 逐条 create，保留用户编辑的标题与 LLM 给出的 scope/fields/source。
+    // 并发提交 + allSettled：某条失败不影响已入库的其余条，按实际成功数提示并刷新。
+    const settle = await Promise.allSettled(chosen.map((c) => api('/api/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: c.title,
+        content: c.content,
+        scope: c.scope,
+        fields: c.fields,
+        source: { ...c.source, type: c.source.type || 'import', note: c.source.note || sourceNote },
+        status: 'draft'
+      })
+    })));
+    const created = settle.filter((r) => r.status === 'fulfilled').length;
+    const failed = settle.length - created;
+    if (failed) {
+      // 保留弹窗与原文输入：把已成功入库的候选从 state 中移除，仅在弹窗里留下失败项，
+      // 用户手改过的内容不丢失，可直接改完重试失败项（全成功后才关弹窗、清空原文）。
+      const failedCandidates = [];
+      settle.forEach((r, i) => {
+        if (r.status === 'fulfilled') return;
+        const original = state.candidates[chosen[i].index] || {};
+        failedCandidates.push({
+          ...original,
+          title: chosen[i].title,
+          content: chosen[i].content,
+          scope: chosen[i].scope,
+          fields: chosen[i].fields,
+          source: chosen[i].source
+        });
+      });
+      state.candidates = failedCandidates;
+      renderCandidates();
+      $('#candidateTitle').textContent = `待重试候选 · ${state.candidates.length} 条`;
+      showNotice('#ruleNotice', 'err', `已入库 ${created} 条，${failed} 条失败；失败候选已保留，请修改后重试失败项`);
+    } else {
+      showNotice('#ruleNotice', '', `已从文档导入 ${created} 条草稿`);
+      closeCandidateModal();
+      $('#docImportText').value = '';
+    }
+    await loadRules();
+  } catch (error) {
+    showNotice('#ruleNotice', 'err', error.message);
+  } finally {
+    $('#candidateConfirm').disabled = false;
+    $('#candidateConfirm').textContent = '确认入库';
   }
 }
 
