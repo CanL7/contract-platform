@@ -35,8 +35,9 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
         int(CONFIG["maxChunks"]),
     )
 
+    pages_by_number = {page.number: page.text for page in parsed.pages}
     choice = resolve_model(model_alias)
-    extractor = Extractor(build_llm(choice, int(CONFIG["maxTokens"])))
+    extractor = Extractor(build_llm(choice, int(CONFIG["maxTokens"])), pages_by_number)
 
     per_chunk_rules: dict[int, list[dict[str, Any]]] = {}
     rule_index: dict[str, dict[str, Any]] = {}
@@ -50,6 +51,8 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
         return extractor.extract_chunk(chunk, per_chunk_rules[chunk.index])
 
     warnings: list[str] = list(parsed.warnings)
+    if getattr(parsed, "table_count", 0):
+        warnings.append(f"已识别并还原 {parsed.table_count} 处表格为行结构")
     hits: list[dict[str, Any]] = []
     failures: list[str] = []
     workers = max(1, int(CONFIG["concurrency"]))

@@ -120,6 +120,7 @@ function bindGlobal() {
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
+  $('#textModalClose').addEventListener('click', closeTextModal);
   $('#historyClose').addEventListener('click', closeHistoryModal);
   $('#historyCancel').addEventListener('click', closeHistoryModal);
   $('#queueToggle').addEventListener('click', () => {
@@ -136,7 +137,7 @@ function bindGlobal() {
   $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeCandidateModal(); }
+    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeTextModal(); closeCandidateModal(); }
   });
 }
 
@@ -536,11 +537,16 @@ function renderDetail(doc, extraction) {
     const quote = item.quote
       ? `<details><summary>原文</summary><div class="quote">${esc(item.quote)}</div></details>`
       : '';
+    const locate = (item.quote && item.page)
+      ? `<button class="link-btn" data-locate data-page="${esc(item.page)}"
+           data-start="${esc(item.offsetStart ?? '')}" data-end="${esc(item.offsetEnd ?? '')}" type="button">在原文中定位</button>`
+      : '';
     return `<div class="proof-row" style="animation-delay:${delay}ms">
       <div class="field-label">${esc(item.label || field.label)}</div>
       <div>
         <div class="field-value">${esc(item.value)}${page}</div>
         ${quote}
+        ${locate}
       </div>
     </div>`;
   }).join('');
@@ -607,6 +613,63 @@ function renderDetail(doc, extraction) {
   $('#exportJson').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=json`; });
   $('#resetReview').addEventListener('click', () => renderDetail(doc, extraction));
   $('#saveReview').addEventListener('click', saveReview);
+  pane.querySelectorAll('[data-locate]').forEach((button) => {
+    button.addEventListener('click', () => openSourceFromButton(button));
+  });
+}
+
+/* ---------- 原文定位 ---------- */
+
+let textModalToken = 0;
+
+function closeTextModal() {
+  textModalToken += 1; // 作废进行中的请求，避免关闭后旧响应仍覆盖弹窗
+  $('#textModal').hidden = true;
+  $('#pageText').textContent = '';
+  $('#textMeta').textContent = '';
+}
+
+function isValidOffset(text, start, end) {
+  return Number.isInteger(start) && Number.isInteger(end)
+    && start >= 0 && end >= start && end <= text.length;
+}
+
+function renderHighlightedText(text, start, end) {
+  if (!isValidOffset(text, start, end)) return esc(text);
+  return `${esc(text.slice(0, start))}<mark class="quote-hit">${esc(text.slice(start, end))}</mark>${esc(text.slice(end))}`;
+}
+
+async function openSourceModal(page, offsetStart, offsetEnd) {
+  const doc = state.currentDoc;
+  if (!doc || !doc.id || !Number.isInteger(page)) {
+    toast('无法定位到原文页面', 'err');
+    return;
+  }
+  const token = ++textModalToken;
+  try {
+    const data = await api(`/api/documents/${doc.id}/text?page=${page}`);
+    if (token !== textModalToken) return; // 已关闭或切到别的字段，丢弃过期响应
+    $('#textModalTitle').textContent = `${doc.filename} · 第 ${data.page} 页`;
+    $('#textMeta').textContent = isValidOffset(data.text, offsetStart, offsetEnd)
+      ? `高亮区间 ${offsetStart}–${offsetEnd}`
+      : '未定位到精确区间，展示整页';
+    $('#pageText').innerHTML = renderHighlightedText(data.text, offsetStart, offsetEnd);
+    $('#textModal').hidden = false;
+    const hit = $('#pageText mark.quote-hit');
+    if (hit) hit.scrollIntoView({ block: 'center' });
+  } catch (error) {
+    if (token !== textModalToken) return; // 过期请求的错误也不提示
+    $('#textMeta').textContent = '原文加载失败';
+    $('#pageText').textContent = '';
+    toast(error.message, 'err');
+  }
+}
+
+function openSourceFromButton(button) {
+  const page = Number(button.dataset.page);
+  const start = button.dataset.start === '' ? null : Number(button.dataset.start);
+  const end = button.dataset.end === '' ? null : Number(button.dataset.end);
+  openSourceModal(page, start, end);
 }
 
 async function rerunExtraction(documentId) {
