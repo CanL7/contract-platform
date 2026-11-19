@@ -93,7 +93,7 @@ def parse_case(path: Path, filename: str):
     return parse_document(filename, path.read_bytes())
 
 
-def run_case(case: dict, model_alias: str | None, extractor_factory) -> CaseResult:
+def run_case(case: dict, extractor_factory) -> CaseResult:
     result = CaseResult(
         case_id=case["id"],
         file=case["file"],
@@ -310,7 +310,7 @@ def main() -> int:
     results: list[CaseResult] = []
     for case in cases:
         print(f"[run] {case['id']} ({case['file']})", flush=True)
-        result = run_case(case, args.model, extractor_factory)
+        result = run_case(case, extractor_factory)
         if result.status == "parse_error" and case.get("expect_parse_error"):
             result.status = "skipped"
         print(
@@ -335,7 +335,12 @@ def main() -> int:
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "model": choice.alias,
     }
-    baseline = json.loads(Path(args.baseline).read_text("utf-8")) if args.baseline else None
+    baseline = None
+    if args.baseline:
+        try:
+            baseline = json.loads(Path(args.baseline).read_text("utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"基线读取失败，本次不做对比：{exc}")
 
     outdir = ROOT / args.outdir
     outdir.mkdir(parents=True, exist_ok=True)
