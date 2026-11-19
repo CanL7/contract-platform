@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import collections
 import io
 import json
+import threading
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -144,6 +146,67 @@ async def document_detail(document_id: str):
     return {"document": document, "extractions": [{key: value for key, value in run.items()} for run in runs]}
 
 
+# 页文本缓存：每份文档解析后的 pages 较大（单文档可达 20MB 文本），按条目数做 LRU 上限，
+# 避免长时间运行、大量文档上传后内存无界增长。键为 document_id，值为 (mtime_ns, pages)。
+_TEXT_CACHE_MAX = 32
+_TEXT_CACHE: collections.OrderedDict[str, tuple[int, list[Any]]] = collections.OrderedDict()
+_TEXT_CACHE_LOCK = threading.Lock()
+
+
+def _cached_pages(document_id: str, document: dict[str, Any]) -> list[Any]:
+    """按 document_id 缓存解析后的页列表，文件 mtime 变化时失效。
+
+    读字节 + 解析是同步 IO/CPU 重活，必须放在全局锁外执行，否则不同文档的首次解析
+    会被串行化、互相阻塞。锁只保护缓存字典的短读改写；同一文档并发首次请求可能各自
+    解析一次，代价远低于全局串行。文件在检查后被删除时统一转成 410。
+    """
+    path = Path(document["storedPath"])
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+
+    with _TEXT_CACHE_LOCK:
+        cached = _TEXT_CACHE.get(document_id)
+        if cached and cached[0] == mtime:
+            _TEXT_CACHE.move_to_end(document_id)
+            return cached[1]
+
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+    parsed = parse_document(document["filename"], data)
+
+    with _TEXT_CACHE_LOCK:
+        cached = _TEXT_CACHE.get(document_id)
+        if cached and cached[0] == mtime:
+            # 等待解析期间已有并发请求写入了同版本结果，直接复用。
+            _TEXT_CACHE.move_to_end(document_id)
+            return cached[1]
+        _TEXT_CACHE[document_id] = (mtime, parsed.pages)
+        _TEXT_CACHE.move_to_end(document_id)
+        while len(_TEXT_CACHE) > _TEXT_CACHE_MAX:
+            _TEXT_CACHE.popitem(last=False)
+    return parsed.pages
+
+
+@app.get("/api/documents/{document_id}/text")
+def document_text(document_id: str, page: int = 1):
+    # 普通 def（非 async）：FastAPI 会把它放进线程池，避免阻塞事件循环。
+    document = store.get_document(document_id)
+    if not document:
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    path = Path(document["storedPath"])
+    if not path.exists():
+        raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
+    pages = _cached_pages(document_id, document)
+    page_obj = next((item for item in pages if item.number == page), None)
+    if page_obj is None:
+        raise PlatformError(404, "page_not_found", f"第 {page} 页不存在或没有可提取文字")
+    return {"page": page_obj.number, "text": page_obj.text, "total": len(pages)}
+
+
 @app.delete("/api/documents/{document_id}")
 async def delete_document(document_id: str):
     document = store.get_document(document_id)
@@ -151,6 +214,8 @@ async def delete_document(document_id: str):
         raise PlatformError(404, "document_not_found", "文档不存在")
     Path(document["storedPath"]).unlink(missing_ok=True)
     store.delete_document(document_id)
+    with _TEXT_CACHE_LOCK:
+        _TEXT_CACHE.pop(document_id, None)
     return {"ok": True}
 
 
@@ -253,6 +318,8 @@ async def review_extraction(request: Request, extraction_id: str):
             "value": text,
             "quote": previous.get("quote") or "",
             "page": previous.get("page"),
+            "offsetStart": previous.get("offsetStart"),
+            "offsetEnd": previous.get("offsetEnd"),
             "verified": True,
             "reviewed": True,
         }
