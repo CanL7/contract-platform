@@ -130,6 +130,9 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
                             piece_text = piece_text.strip()
                             if piece_text:
                                 chunks.append(Chunk(len(chunks), page_number, page_number, piece_text))
+                        if len(chunks) > max_chunks:
+                            raise PlatformError(413, "document_too_long",
+                                                f"文档切分后超过 {max_chunks} 块，请拆分合同或调大 chunkChars")
                         break
                 continue
             if piece and piece_chars + len(line) + 1 > chunk_chars:
