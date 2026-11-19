@@ -32,6 +32,6 @@ jobs:
           sticky_summary: 'true'
           incremental: 'true'
           checkpoint_range: 'true'
-          route_severity_below: low
+          route_severity_below: medium
           max_tokens_budget: '800000'
           ocr_version: '1.13.11'
