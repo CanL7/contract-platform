@@ -968,7 +968,7 @@ function renderCandidates() {
       </label>
       <div class="candidate-body">
         <input class="text candidate-title" data-index="${i}" value="${esc(c.title || '')}" placeholder="标题" />
-        <textarea class="candidate-content" data-index="${i}" rows="2" placeholder="规则内容">${esc(c.content || '')}</textarea>
+        <textarea class="candidate-content" data-index="${i}" rows="2" placeholder="规则内容"></textarea>
         <div class="candidate-meta">
           <span>范围：${esc(c.scope || 'general')}</span>
           <span>字段：${esc((c.fields || []).join('、') || '—')}</span>
@@ -977,6 +977,10 @@ function renderCandidates() {
         </div>
       </div>
     </div>`).join('');
+  // textarea 用 DOM value 赋值：保留 & < > 等原文，又不会被内容里的 </textarea> 破坏结构
+  state.candidates.forEach((c, i) => {
+    $(`.candidate-content[data-index="${i}"]`).value = c.content || '';
+  });
 }
 
 function closeCandidateModal() {
@@ -989,37 +993,46 @@ async function confirmCandidates() {
     showNotice('#ruleNotice', 'err', '请至少勾选一条候选');
     return;
   }
-  // 用 DOM 里的当前值（允许用户在弹窗里改过内容）
+  // 用 DOM 里的当前值（允许用户在弹窗里改过内容），并带上候选的 scope/fields
   const chosen = picked.map((box) => {
     const i = Number(box.dataset.index);
+    const candidate = state.candidates[i] || {};
     const title = $(`.candidate-title[data-index="${i}"]`).value.trim();
     const content = $(`.candidate-content[data-index="${i}"]`).value.trim();
-    return { title, content };
-  }).filter((c) => c.content.length >= 4);
+    return {
+      title,
+      content,
+      scope: candidate.scope || 'general',
+      fields: candidate.fields || [],
+      source: candidate.source || {}
+    };
+  }).filter((c) => c.content.length >= 6);  // 与后端 import/create 的 >= 6 阈值对齐
   if (!chosen.length) {
-    showNotice('#ruleNotice', 'err', '勾选的规则内容太短（至少 4 个字）');
+    showNotice('#ruleNotice', 'err', '勾选的规则内容太短（至少 6 个字）');
     return;
   }
   const sourceNote = $('#docImportSource').value.trim() || '文档导入';
-  // 用空行拼接，复用现有 import 接口（整批共用来源，符合"每条带来源"）
-  const text = chosen.map((c) => c.content).join('\n\n');
   $('#candidateConfirm').disabled = true;
   $('#candidateConfirm').textContent = '入库中…';
   try {
-    const result = await api('/api/rules/import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text,
-        scope: 'general',
-        fields: [],
-        source: { type: 'import', note: sourceNote }
-      })
-    });
-    const skipped = result.skipped?.length || 0;
-    let message = `已从文档导入 ${result.count} 条草稿`;
-    if (skipped) message += `；跳过重复 ${skipped} 条`;
-    showNotice('#ruleNotice', '', message);
+    // 逐条 create，保留用户编辑的标题与 LLM 给出的 scope/fields/source
+    let created = 0;
+    for (const c of chosen) {
+      await api('/api/rules', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: c.title,
+          content: c.content,
+          scope: c.scope,
+          fields: c.fields,
+          source: { ...c.source, type: c.source.type || 'import', note: c.source.note || sourceNote },
+          status: 'draft'
+        })
+      });
+      created += 1;
+    }
+    showNotice('#ruleNotice', '', `已从文档导入 ${created} 条草稿`);
     closeCandidateModal();
     $('#docImportText').value = '';
     await loadRules();

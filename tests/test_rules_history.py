@@ -253,6 +253,29 @@ def test_split_candidates() -> None:
           len({c["content"] for c in merged["candidates"]}) == 3,
           str([c["content"] for c in merged["candidates"]]))
 
+    # 模型把 fields 输出成数字/字符串时，不能抛 TypeError 拖累整批降级
+    bad_fields_json = (
+        '{"candidates":['
+        '{"content":"合同金额必须逐字照抄原文。","fields":1},'
+        '{"content":"违约金比例必须按原文记载。","fields":"amount"}'
+        ']}'
+    )
+    tolerant = rules.split_candidates(doc, source, llm=_FakeLLM(bad_fields_json))
+    check("fields非列表仍走LLM", tolerant["method"] == "llm", tolerant["method"])
+    check("fields非列表按空数组", all(c["fields"] == [] for c in tolerant["candidates"]),
+          str([c["fields"] for c in tolerant["candidates"]]))
+
+    # 逐条 create 保留用户编辑的标题与 LLM 给出的 scope/fields/source
+    kept = rules.create({
+        "title": "付款节点", "content": "付款节点必须逐条列出比例与触发条件。",
+        "scope": "service", "fields": ["payment"],
+        "source": {"type": "import", "note": "采购规范 v2"}, "status": "draft",
+    })
+    check("create保留编辑标题", kept["title"] == "付款节点", kept["title"])
+    check("create保留scope", kept["scope"] == "service", kept["scope"])
+    check("create保留fields", kept["fields"] == ["payment"], str(kept["fields"]))
+    check("create保留来源", kept["source"].get("note") == "采购规范 v2", str(kept["source"]))
+
     # 空文档报错
     try:
         rules.split_candidates("", source, llm=_FakeLLM(good_json))

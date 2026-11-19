@@ -205,7 +205,8 @@ def _normalize_candidates(payload: Any, source: dict[str, Any]) -> list[dict[str
         if len(content) < 6 or content in seen:
             continue
         seen.add(content)
-        fields = [name for name in (item.get("fields") or []) if name in FIELD_LABELS]
+        raw_fields = item.get("fields")
+        fields = [name for name in raw_fields if name in FIELD_LABELS] if isinstance(raw_fields, list) else []
         scope = str(item.get("scope") or "general")
         if scope not in VALID_SCOPES:
             scope = "general"
