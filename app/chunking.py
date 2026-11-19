@@ -112,14 +112,18 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
                 start = 0
                 while start < len(line):
                     end = min(start + chunk_chars, len(line))
+                    cut_at_sep = False
                     if end < len(line):
                         cut = line.rfind(sep, start, end)
                         if cut != -1 and cut > start:
                             end = cut
+                            cut_at_sep = True
                     seg = line[start:end].strip()
                     if seg:
                         chunks.append(Chunk(len(chunks), page_number, page_number, seg))
-                    start = end + (len(sep) if end < len(line) else 0)
+                    # 只有真的在分隔符处断开，才额外跳过分隔符本身；
+                    # 硬切（未找到分隔符）时直接推进到窗口末尾，避免丢字符。
+                    start = end + (len(sep) if cut_at_sep else 0)
                 continue
             if piece and piece_chars + len(line) + 1 > chunk_chars:
                 chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
