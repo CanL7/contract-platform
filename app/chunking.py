@@ -12,36 +12,36 @@ from .parsers import Page, TABLE_START, TABLE_END
 SEPARATORS = ["\n第", "\n", "。", "；", "！", "？", "，", ""]
 
 
-def _split_table_block(text: str) -> tuple[list[str], list[str]]:
-    """把文本按表格块拆成 (普通文本段, 表格块文本段)。
+def _split_table_block(text: str) -> list[tuple[str, str]]:
+    """把文本按表格块拆成按原文顺序排列的片段列表，每项为 (kind, content)。
 
-    表格块（TABLE_START..TABLE_END）内部的行是一行一条，分块时保持整块原子，
-    绝不在表格行中间切开。返回的表格块文本已去掉标记，保留换行结构。
+    kind 取值："text" 表示普通文本，"table" 表示表格块。返回顺序与原文一致，
+    调用方可按序交替处理，避免丢失表格与正文的相对位置。表格块已去掉标记，
+    保留「一行一条」的换行结构。
     """
     if TABLE_START not in text:
-        return [text], []
+        return [("text", text)] if text.strip() else []
 
-    plain: list[str] = []
-    tables: list[str] = []
+    segments: list[tuple[str, str]] = []
     remaining = text
     while True:
         start = remaining.find(TABLE_START)
         if start == -1:
             if remaining.strip():
-                plain.append(remaining)
+                segments.append(("text", remaining))
             break
         if remaining[:start].strip():
-            plain.append(remaining[:start])
+            segments.append(("text", remaining[:start]))
         end = remaining.find(TABLE_END, start)
         if end == -1:
             # 标记未闭合，按普通文本处理剩余部分
-            plain.append(remaining[start:])
+            segments.append(("text", remaining[start:]))
             break
         table_body = remaining[start + len(TABLE_START):end].strip()
         if table_body:
-            tables.append(table_body)
+            segments.append(("table", table_body))
         remaining = remaining[end + len(TABLE_END):]
-    return plain, tables
+    return segments
 
 
 @dataclass
@@ -87,12 +87,16 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
             chunks.append(Chunk(len(chunks), page_number, page_number, text.strip()))
 
     for page in pages:
-        # 先分离表格块与普通文本，表格块作为原子单元处理
-        plain_parts, table_parts = _split_table_block(page.text)
+        # 按原文顺序拆分普通文本与表格块，表格块作为原子单元处理
+        for kind, content in _split_table_block(page.text):
+            if kind == "table":
+                # 表格块：原子加入，保持「行 = 一条」
+                flush()
+                add_atomic(content, page.number)
+                continue
 
-        # 普通文本部分：按原有缓冲逻辑合并
-        for part in plain_parts:
-            part = part.strip()
+            # 普通文本部分：按原有缓冲逻辑合并
+            part = content.strip()
             if not part:
                 continue
             if buffered_chars and buffered_chars + len(part) > chunk_chars:
@@ -109,11 +113,6 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
                 if len(chunks) > max_chunks:
                     raise PlatformError(413, "document_too_long",
                                         f"文档切分后超过 {max_chunks} 块，请拆分合同或调大 chunkChars")
-
-        # 表格块：原子加入，保持「行 = 一条」
-        flush()
-        for table_body in table_parts:
-            add_atomic(table_body, page.number)
 
         if len(chunks) > max_chunks:
             raise PlatformError(413, "document_too_long",
