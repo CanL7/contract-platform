@@ -265,10 +265,15 @@ def test_deploy_files() -> None:
     check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
     check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
     check("start.ps1 容器 ID 判空", "$cids.Count -eq 0" in start_ps)
-    check("start.ps1 健康状态判空", "no health status" in start_ps and "$rawText" in start_ps)
+    check("start.ps1 记录最后一次 inspect 输出", "$lastInspect" in start_ps
+          and "Last inspect" in start_ps)
+    check("start.ps1 inspect 失败继续重试",
+          'throw "docker inspect failed' not in start_ps and "no health status" not in start_ps)
     check("start.ps1 捕获 inspect 异常", "PSNativeCommandUseErrorActionPreference" in start_ps
           and "catch" in start_ps)
     check("start.ps1 引号感知解析", "$value.IndexOf($first, 1)" in start_ps)
+    check("start.ps1 PORT 校验防溢出", "[int]::TryParse" in start_ps
+          and "$portNumber" in start_ps)
 
     start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
     check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
@@ -276,6 +281,8 @@ def test_deploy_files() -> None:
     check("start.sh 引号感知解析", "clean_env_value" in start_sh
           and 'sed -E' in start_sh)
     check("start.sh 校验数据目录属主与权限", "'%u:%g'" in start_sh and "[ ! -w data ]" in start_sh)
+    check("start.sh 属主不符可写时警告放行", "Warning: data/ owner" in start_sh
+          and "owner=$owner (container" in start_sh)
 
     stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
     check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)

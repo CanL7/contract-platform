@@ -62,7 +62,10 @@ if (-not (Test-Path '.env')) {
 }
 
 $port = Get-DotEnvValue -Name 'PORT' -Default '8100'
-if ($port -notmatch '^\d+$' -or [int]$port -lt 1 -or [int]$port -gt 65535) {
+$portNumber = 0
+if ($port -notmatch '^\d+$' -or
+    -not [int]::TryParse($port, [ref]$portNumber) -or
+    $portNumber -lt 1 -or $portNumber -gt 65535) {
     throw "Invalid PORT in .env: $port"
 }
 
@@ -83,6 +86,8 @@ $cid = $cids[0]
 
 Write-Host 'Waiting for container health check...'
 $ready = $false
+$inspectCode = 1
+$lastInspect = ''
 $oldNativePreference = $PSNativeCommandUseErrorActionPreference
 $PSNativeCommandUseErrorActionPreference = $false
 try {
@@ -96,15 +101,9 @@ try {
             $rawStatus = $_.Exception.Message
             $inspectCode = 1
         }
-        $rawText = (@($rawStatus) -join ' ').Trim()
-        if ($inspectCode -ne 0) {
-            throw "docker inspect failed (exit=$inspectCode, output='$rawText'). Run: docker inspect $cid"
-        }
+        $lastInspect = (@($rawStatus) -join ' ').Trim()
         $statuses = @($rawStatus | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        if ($statuses.Count -eq 0) {
-            throw "docker inspect returned no health status (output='$rawText'). Run: docker inspect $cid"
-        }
-        if ($statuses[0] -eq 'healthy') {
+        if ($inspectCode -eq 0 -and $statuses.Count -gt 0 -and $statuses[0] -eq 'healthy') {
             $ready = $true
             break
         }
@@ -114,6 +113,6 @@ try {
     $PSNativeCommandUseErrorActionPreference = $oldNativePreference
 }
 if (-not $ready) {
-    throw 'Service not healthy within 60s. Run: docker compose logs app'
+    throw "Service not healthy within 60s. Last inspect (exit=$inspectCode, output='$lastInspect'). Run: docker compose logs app"
 }
 Write-Host "Service is up: http://localhost:$port"

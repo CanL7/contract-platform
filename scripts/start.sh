@@ -59,10 +59,14 @@ fi
 mkdir -p data
 if [ "$(uname -s)" = "Linux" ]; then
   owner="$(stat -c '%u:%g' data 2>/dev/null || echo unknown)"
-  if [ "$owner" != "1000:1000" ] || [ ! -w data ]; then
-    echo "data/ owner=$owner; container uses UID/GID 1000:1000 and needs write access." >&2
-    echo "Run: sudo chown -R 1000:1000 data && chmod u+rwx data" >&2
+  if [ ! -w data ]; then
+    echo "data/ owner=$owner is not writable by the current user; the container needs write access." >&2
+    echo "Run: sudo chown -R \$(id -u):\$(id -g) data && chmod u+rwx data" >&2
     exit 1
+  fi
+  if [ "$owner" != "1000:1000" ]; then
+    echo "Warning: data/ owner=$owner (container runs as UID/GID 1000:1000); writes may fail." >&2
+    echo "If the app cannot write data/, run: sudo chown -R 1000:1000 data" >&2
   fi
 fi
 
