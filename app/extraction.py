@@ -138,6 +138,8 @@ def locate_in_pages(
     quote: str,
 ) -> tuple[int, int, int] | None:
     """跨页查找 quote，返回 (页码, start, end)；优先 LLM 给出的页。"""
+    if not (page_start <= preferred_page <= page_end):
+        preferred_page = page_start
     candidates = [preferred_page]
     candidates.extend(
         page for page in range(page_start, page_end + 1) if page != preferred_page

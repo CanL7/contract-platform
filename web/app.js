@@ -635,7 +635,7 @@ function renderHighlightedText(text, start, end) {
 }
 
 function findQuoteRange(text, quote) {
-  const target = (quote || '').trim();
+  const target = (quote || '').trim().replace(/^[“”"']+|[“”"']+$/g, '');
   if (!target) return null;
   const index = text.indexOf(target);
   if (index >= 0) return { start: index, end: index + target.length };
