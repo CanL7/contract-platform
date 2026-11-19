@@ -143,6 +143,9 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
         return page.get_text("text")
 
 
+_TABLE_BLOCK_PATTERN = re.compile(r"\[表格\].*?\[/表格\]", re.S)
+
+
 def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) -> list[Page]:
     """
     识别并移除全局重复的页眉、页脚与页码
@@ -158,7 +161,9 @@ def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) ->
 
     # 统计每页首尾行的出现频次（去重后统计，避免短页重叠重复计数）
     for page in pages:
-        lines = [line.strip() for line in page.text.split("\n") if line.strip()]
+        # 表格块内的行不参与页眉页脚统计，否则表头/表格标记会被误判为全局页眉
+        body = _TABLE_BLOCK_PATTERN.sub("\n", page.text)
+        lines = [line.strip() for line in body.split("\n") if line.strip()]
         if not lines:
             continue
         edge_lines = set(lines[:3] + lines[-3:])
@@ -177,17 +182,23 @@ def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) ->
         lines = page.text.split("\n")
         filtered_lines = []
         total_lines = len(lines)
+        in_table = False
 
         for idx, line in enumerate(lines):
             stripped = line.strip()
+            if stripped == TABLE_START:
+                in_table = True
             # 仅在页面首尾各3行的范围内执行清理
             is_edge = idx < 3 or idx >= total_lines - 3
-            if is_edge:
+            # 表格块内的行与标记行不参与清理，避免破坏表格结构
+            if is_edge and not in_table:
                 if stripped in global_hf_lines:
                     continue
                 if _PAGE_NUM_PATTERN.match(stripped):
                     continue
             filtered_lines.append(line)
+            if stripped == TABLE_END:
+                in_table = False
 
         cleaned_text = "\n".join(filtered_lines).strip()
         cleaned_pages.append(Page(page.number, cleaned_text))
