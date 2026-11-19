@@ -979,7 +979,8 @@ function renderCandidates() {
     </div>`).join('');
   // textarea 用 DOM value 赋值：保留 & < > 等原文，又不会被内容里的 </textarea> 破坏结构
   state.candidates.forEach((c, i) => {
-    $(`.candidate-content[data-index="${i}"]`).value = c.content || '';
+    const node = $(`.candidate-content[data-index="${i}"]`);
+    if (node) node.value = c.content || '';
   });
 }
 
@@ -1015,24 +1016,27 @@ async function confirmCandidates() {
   $('#candidateConfirm').disabled = true;
   $('#candidateConfirm').textContent = '入库中…';
   try {
-    // 逐条 create，保留用户编辑的标题与 LLM 给出的 scope/fields/source
-    let created = 0;
-    for (const c of chosen) {
-      await api('/api/rules', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: c.title,
-          content: c.content,
-          scope: c.scope,
-          fields: c.fields,
-          source: { ...c.source, type: c.source.type || 'import', note: c.source.note || sourceNote },
-          status: 'draft'
-        })
-      });
-      created += 1;
+    // 逐条 create，保留用户编辑的标题与 LLM 给出的 scope/fields/source。
+    // 并发提交 + allSettled：某条失败不影响已入库的其余条，按实际成功数提示并刷新。
+    const settle = await Promise.allSettled(chosen.map((c) => api('/api/rules', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: c.title,
+        content: c.content,
+        scope: c.scope,
+        fields: c.fields,
+        source: { ...c.source, type: c.source.type || 'import', note: c.source.note || sourceNote },
+        status: 'draft'
+      })
+    })));
+    const created = settle.filter((r) => r.status === 'fulfilled').length;
+    const failed = settle.length - created;
+    if (failed) {
+      showNotice('#ruleNotice', 'err', `已入库 ${created} 条，${failed} 条失败；请到规则列表检查后重试失败项`);
+    } else {
+      showNotice('#ruleNotice', '', `已从文档导入 ${created} 条草稿`);
     }
-    showNotice('#ruleNotice', '', `已从文档导入 ${created} 条草稿`);
     closeCandidateModal();
     $('#docImportText').value = '';
     await loadRules();
