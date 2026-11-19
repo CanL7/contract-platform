@@ -17,6 +17,22 @@ except ImportError:
 SAMPLES_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "samples")
 
 
+def test_header_footer_removal_keeps_table_blocks():
+    """表格块被拼在页末时，不能被当成重复页脚整块删除"""
+    table = "[表格]\n名称 | 金额\n甲方 | 100\n[/表格]"
+    mock_pages = [
+        Page(i + 1, f"正文内容第{i}页，甲方应于约定期限内支付款项。" + ("\n\n" + table if i < 7 else ""))
+        for i in range(10)
+    ]
+    result = _remove_headers_footers(mock_pages)
+    for page in result[:7]:
+        assert "[表格]" in page.text
+        assert "[/表格]" in page.text
+        assert "甲方 | 100" in page.text
+    merged = _merge_paragraph_lines(result[0].text)
+    assert "甲方 | 100" in merged
+
+
 def test_header_footer_removal():
     """版式1：单栏带页眉页脚+页码"""
     mock_pages = [
@@ -62,6 +78,7 @@ def test_multi_column():
 
 if __name__ == "__main__":
     test_header_footer_removal()
+    test_header_footer_removal_keeps_table_blocks()
     test_line_break_merge()
     test_multi_column()
     print("\n🎉 所有清洗单测通过")
