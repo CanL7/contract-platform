@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import unicodedata
@@ -73,9 +74,32 @@ def _flexible_pattern(text: str) -> str:
     )
 
 
-def _utf16_len(text: str) -> int:
-    """UTF-16 码元长度，与前端 String.length / String.slice 的计数一致。"""
-    return len(text.encode("utf-16-le")) // 2
+@functools.lru_cache(maxsize=128)
+def _compile_flexible(text: str) -> re.Pattern[str]:
+    """编译空白弹性正则，缓存以避免逐字段重复 compile。"""
+    return re.compile(_flexible_pattern(text))
+
+
+@functools.lru_cache(maxsize=128)
+def _compile_ellipsis(pieces: tuple[str, ...]) -> re.Pattern[str]:
+    """编译省略号正则；gap 限定在单行内，避免跨段落/跨条款误匹配。"""
+    gap = r"[^\r\n]{0,%d}?" % _ELLIPSIS_MAX_GAP
+    return re.compile(gap.join(pieces))
+
+
+@functools.lru_cache(maxsize=64)
+def _utf16_offsets(text: str) -> tuple[int, ...]:
+    """返回前缀 UTF-16 码元长度表：offsets[i] == _utf16_len(text[:i])。
+
+    一次建表、多次 O(1) 取值，避免对整页前缀反复 encode；同一页多个字段命中时由
+    lru_cache 复用。UTF-16 码元计数与前端 String.length / String.slice 一致。
+    """
+    offsets = [0]
+    total = 0
+    for ch in text:
+        total += 1 + (1 if ord(ch) > 0xFFFF else 0)
+        offsets.append(total)
+    return tuple(offsets)
 
 
 def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
@@ -84,20 +108,25 @@ def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
     if not quote:
         return None
 
+    offsets = _utf16_offsets(page_text)
+
     index = page_text.find(quote)
     if index >= 0:
-        return _utf16_len(page_text[:index]), _utf16_len(page_text[:index + len(quote)])
+        return offsets[index], offsets[index + len(quote)]
 
-    pieces = [_flexible_pattern(piece.strip()) for piece in _ELLIPSIS_RE.split(quote) if piece.strip()]
+    pieces = tuple(
+        _flexible_pattern(piece.strip())
+        for piece in _ELLIPSIS_RE.split(quote)
+        if piece.strip()
+    )
     if len(pieces) >= 2:
-        gap = ".{0,%d}?" % _ELLIPSIS_MAX_GAP
-        match = re.compile(gap.join(pieces), re.S).search(page_text)
+        match = _compile_ellipsis(pieces).search(page_text)
         if match:
-            return _utf16_len(page_text[:match.start()]), _utf16_len(page_text[:match.end()])
+            return offsets[match.start()], offsets[match.end()]
 
-    match = re.search(_flexible_pattern(quote), page_text, re.S)
+    match = _compile_flexible(quote).search(page_text)
     if match:
-        return _utf16_len(page_text[:match.start()]), _utf16_len(page_text[:match.end()])
+        return offsets[match.start()], offsets[match.end()]
     return None
 
 

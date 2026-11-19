@@ -534,7 +534,7 @@ function renderDetail(doc, extraction) {
       : '';
     const locate = (item.quote && item.page)
       ? `<button class="link-btn" data-locate data-page="${esc(item.page)}"
-           data-start="${item.offsetStart ?? ''}" data-end="${item.offsetEnd ?? ''}" type="button">在原文中定位</button>`
+           data-start="${esc(item.offsetStart ?? '')}" data-end="${esc(item.offsetEnd ?? '')}" type="button">在原文中定位</button>`
       : '';
     return `<div class="proof-row" style="animation-delay:${delay}ms">
       <div class="field-label">${esc(item.label || field.label)}</div>
@@ -654,6 +654,8 @@ async function openSourceModal(page, offsetStart, offsetEnd) {
     if (hit) hit.scrollIntoView({ block: 'center' });
   } catch (error) {
     if (token !== textModalToken) return; // 过期请求的错误也不提示
+    $('#textMeta').textContent = '原文加载失败';
+    $('#pageText').textContent = '';
     toast(error.message, 'err');
   }
 }
