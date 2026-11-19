@@ -92,13 +92,24 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
             chunks.append(Chunk(len(chunks), page_number, page_number, text))
             return
 
-        # 超长表格：按行边界切分，保证单行不被拆散
+        # 超长表格：按行边界切分，保证单行不被拆散；单行仍超限时再按 chunk_chars 硬切
         lines = text.split("\n")
         piece: list[str] = []
         piece_chars = 0
         for line in lines:
             line = line.rstrip()
             if not line:
+                continue
+            # 单行就超过上限：先 flush 已有片段，再对该行按 chunk_chars 硬切，
+            # 避免产出仍超限的 chunk（例如解析器把整张表压成一行的情况）
+            if len(line) > chunk_chars:
+                if piece:
+                    chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
+                    piece, piece_chars = [], 0
+                for i in range(0, len(line), chunk_chars):
+                    seg = line[i:i + chunk_chars].strip()
+                    if seg:
+                        chunks.append(Chunk(len(chunks), page_number, page_number, seg))
                 continue
             if piece and piece_chars + len(line) + 1 > chunk_chars:
                 chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
