@@ -189,6 +189,12 @@ def test_templates() -> None:
     check("自定义模板合并", merged["lessor"]["label"] == "出租人" and "13,500" in merged["rent"]["value"])
     check("自定义模板不缺字段", "lessor" not in missing and "rent" not in missing)
 
+    from app.extraction import coerce_hit_keys
+
+    payload = {"fields": [{"key": "出租人", "value": "张伟", "quote": "甲方（出租人）：张伟", "page": 1}]}
+    coerced = coerce_hit_keys(payload, fields)
+    check("标签映射回 key", coerced["fields"][0]["key"] == "lessor", coerced["fields"][0]["key"])
+
     with TestClient(app) as client:
         listed = client.get("/api/templates").json()["templates"]
         check("模板列表", any(item["builtin"] for item in listed))
@@ -201,6 +207,10 @@ def test_templates() -> None:
         updated = client.put(f"/api/templates/{template_id}", json={"name": "租赁合同 v2"})
         check("更新模板版本递增", updated.status_code == 200
               and updated.json()["template"]["version"] == 2)
+        check("空字段列表返回 400",
+              client.put(f"/api/templates/{template_id}", json={"fields": []}).status_code == 400)
+        check("空名称返回 400",
+              client.put(f"/api/templates/{template_id}", json={"name": "   "}).status_code == 400)
 
         document = store.create_document("demo.txt", "text", 1, 10, str(SAMPLES / "purchase_sample.txt"))
         job = store.create_jobs([document["id"]], None, "general", template_id)[0]

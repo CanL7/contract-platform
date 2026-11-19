@@ -91,10 +91,11 @@ async def update_template(template_id: str, request: Request):
     current = store.get_template(template_id)
     if not current:
         raise PlatformError(404, "template_not_found", "字段模板不存在")
-    name = str(body.get("name") or current["name"]).strip()
+    name = str(body["name"] if "name" in body else current["name"]).strip()
     if not name:
         raise PlatformError(400, "invalid_template_name", "模板名称不能为空")
-    fields = templates.normalize_fields(body.get("fields") or current["fields"])
+    raw_fields = body["fields"] if "fields" in body else current["fields"]
+    fields = templates.normalize_fields(raw_fields)
     updated = store.update_template(template_id, name, fields)
     return {"ok": True, "template": updated}
 

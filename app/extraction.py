@@ -158,6 +158,24 @@ def parse_json_block(text: str) -> Any:
     return json.loads(cleaned[start:end + 1])
 
 
+def coerce_hit_keys(payload: Any, fields: list[dict[str, Any]]) -> Any:
+    """把模型返回的中文标签映射回字段 key，避免 Literal 校验直接失败。"""
+    if not isinstance(payload, dict):
+        return payload
+    hits = payload.get("fields")
+    if not isinstance(hits, list):
+        return payload
+    known = {item["key"] for item in fields}
+    by_label = {item["label"]: item["key"] for item in fields}
+    for hit in hits:
+        if not isinstance(hit, dict):
+            continue
+        key = str(hit.get("key") or "").strip()
+        if key not in known and key in by_label:
+            hit["key"] = by_label[key]
+    return payload
+
+
 class Extractor:
     def __init__(
         self,
@@ -215,13 +233,16 @@ class Extractor:
         return results
 
     def _fallback(self, system: str, chunk: Chunk):
+        keys = "、".join(item["key"] for item in self.fields)
         prompt = (f"{user_prompt(chunk)}\n\n只输出 JSON："
                   '{"fields":[{"key":"字段名","value":"字段值","quote":"原文引用","page":页码}]}，'
+                  f"其中 key 只能取这些值之一：{keys}。"
                   '没有内容时输出 {"fields":[]}。不要输出解释。')
         try:
             message = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
             content = message.content if isinstance(message.content, str) else str(message.content)
-            return self._model.model_validate(parse_json_block(content)).fields
+            payload = coerce_hit_keys(parse_json_block(content), self.fields)
+            return self._model.model_validate(payload).fields
         except Exception as exc:
             raise PlatformError(502, "extraction_failed",
                                 f"结构化抽取失败：{type(exc).__name__} {str(exc)[:120]}") from exc
