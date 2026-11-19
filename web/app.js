@@ -533,20 +533,20 @@ function renderDetail(doc, extraction) {
         <div class="field-value missing">未在合同中找到</div>
       </div>`;
     }
-    const page = item.page ? `<span class="pagemark">第 ${item.page} 页</span>` : '';
+    const page = item.page
+      ? `<button class="pagemark page-link" type="button" data-locate
+           data-page="${esc(item.page)}" data-start="${esc(item.offsetStart ?? '')}"
+           data-end="${esc(item.offsetEnd ?? '')}" data-quote="${esc(item.quote || '')}"
+           title="查看原文">第 ${item.page} 页</button>`
+      : '';
     const quote = item.quote
       ? `<details><summary>原文</summary><div class="quote">${esc(item.quote)}</div></details>`
-      : '';
-    const locate = (item.quote && item.page)
-      ? `<button class="link-btn" data-locate data-page="${esc(item.page)}"
-           data-start="${esc(item.offsetStart ?? '')}" data-end="${esc(item.offsetEnd ?? '')}" type="button">在原文中定位</button>`
       : '';
     return `<div class="proof-row" style="animation-delay:${delay}ms">
       <div class="field-label">${esc(item.label || field.label)}</div>
       <div>
         <div class="field-value">${esc(item.value)}${page}</div>
         ${quote}
-        ${locate}
       </div>
     </div>`;
   }).join('');
@@ -639,7 +639,19 @@ function renderHighlightedText(text, start, end) {
   return `${esc(text.slice(0, start))}<mark class="quote-hit">${esc(text.slice(start, end))}</mark>${esc(text.slice(end))}`;
 }
 
-async function openSourceModal(page, offsetStart, offsetEnd) {
+function findQuoteRange(text, quote) {
+  const target = (quote || '').trim().replace(/^[“”"']+|[“”"']+$/g, '');
+  if (!target) return null;
+  const index = text.indexOf(target);
+  if (index >= 0) return { start: index, end: index + target.length };
+  const parts = target.split(/\s+/).filter(Boolean);
+  if (parts.length < 2) return null;
+  const pattern = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
+  const match = new RegExp(pattern).exec(text);
+  return match ? { start: match.index, end: match.index + match[0].length } : null;
+}
+
+async function openSourceModal(page, offsetStart, offsetEnd, quote) {
   const doc = state.currentDoc;
   if (!doc || !doc.id || !Number.isInteger(page)) {
     toast('无法定位到原文页面', 'err');
@@ -650,10 +662,23 @@ async function openSourceModal(page, offsetStart, offsetEnd) {
     const data = await api(`/api/documents/${doc.id}/text?page=${page}`);
     if (token !== textModalToken) return; // 已关闭或切到别的字段，丢弃过期响应
     $('#textModalTitle').textContent = `${doc.filename} · 第 ${data.page} 页`;
-    $('#textMeta').textContent = isValidOffset(data.text, offsetStart, offsetEnd)
-      ? `高亮区间 ${offsetStart}–${offsetEnd}`
-      : '未定位到精确区间，展示整页';
-    $('#pageText').innerHTML = renderHighlightedText(data.text, offsetStart, offsetEnd);
+    let start = offsetStart;
+    let end = offsetEnd;
+    let meta = '';
+    if (isValidOffset(data.text, start, end)) {
+      meta = `高亮区间 ${start}–${end}`;
+    } else {
+      const fallback = findQuoteRange(data.text, quote);
+      if (fallback) {
+        start = fallback.start;
+        end = fallback.end;
+        meta = '已按引用定位';
+      } else {
+        meta = `第 ${data.page} 页，未找到引用位置`;
+      }
+    }
+    $('#textMeta').textContent = meta;
+    $('#pageText').innerHTML = renderHighlightedText(data.text, start, end);
     $('#textModal').hidden = false;
     const hit = $('#pageText mark.quote-hit');
     if (hit) hit.scrollIntoView({ block: 'center' });
@@ -669,7 +694,7 @@ function openSourceFromButton(button) {
   const page = Number(button.dataset.page);
   const start = button.dataset.start === '' ? null : Number(button.dataset.start);
   const end = button.dataset.end === '' ? null : Number(button.dataset.end);
-  openSourceModal(page, start, end);
+  openSourceModal(page, start, end, button.dataset.quote || '');
 }
 
 async function rerunExtraction(documentId) {

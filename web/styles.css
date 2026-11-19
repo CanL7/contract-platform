@@ -527,6 +527,14 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
   margin-left: 8px;
   white-space: nowrap;
 }
+.page-link {
+  border: none;
+  background: none;
+  padding: 0;
+  line-height: inherit;
+  cursor: pointer;
+}
+.page-link:hover { text-decoration: underline; }
 
 .proof-row details { margin-top: 6px; }
 .proof-row summary {
