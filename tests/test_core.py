@@ -300,6 +300,94 @@ def test_jobs() -> None:
                   and "写库故障" in jobs[extra_job["id"]]["error"])
 
 
+def test_deploy_files() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 非 root 用户", "USER appuser" in dockerfile and "useradd" in dockerfile)
+    check("Dockerfile 动态健康检查",
+          "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
+    check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
+    check("Dockerfile 白名单复制", "COPY . ." not in dockerfile
+          and "COPY app/ ./app/" in dockerfile and "COPY web/ ./web/" in dockerfile)
+    check("Dockerfile 不复制 samples", "COPY samples/" not in dockerfile)
+
+    compose = (ROOT / "docker-compose.yml").read_text("utf-8")
+    check("Compose 端口变量化", "${PORT:-8100}:${PORT:-8100}" in compose)
+    check("Compose 容器端口变量化", "PORT: ${PORT:-8100}" in compose)
+    check("Compose 数据挂载", "./data:/app/data" in compose)
+    check("Compose 应用监听", "HOST: 0.0.0.0" in compose)
+    check("Compose Ollama profile", "profiles:" in compose and "ollama" in compose)
+    check("Compose Ollama 默认宿主地址", "host.docker.internal:11434/v1" in compose)
+    check("Compose host-gateway", "host-gateway" in compose)
+    check("Compose 健康检查", "healthcheck:" in compose and "/api/health" in compose)
+
+    dockerignore = (ROOT / ".dockerignore").read_text("utf-8")
+    for token in (".venv/", "data/", ".env", "*.db", ".ruff_cache/", "dist/", "build/"):
+        check(f"Dockerignore 排除 {token}", token in dockerignore)
+
+    env_example = (ROOT / ".env.example").read_text("utf-8")
+    check("env 示例包含 PORT", "PORT=8100" in env_example)
+    check("env 示例 Ollama 默认宿主地址", "host.docker.internal:11434/v1" in env_example)
+    check("env 示例不覆盖本地 Ollama 地址",
+          not any(line.strip().startswith("OLLAMA_BASE_URL=")
+                  for line in env_example.splitlines()))
+
+    for script in ("scripts/start.ps1", "scripts/start.sh", "scripts/stop.ps1", "scripts/stop.sh"):
+        check(f"脚本存在 {script}", (ROOT / script).exists())
+
+    start_ps = (ROOT / "scripts" / "start.ps1").read_text("utf-8")
+    check("start.ps1 使用容器健康状态", "State.Health.Status" in start_ps)
+    check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
+    check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
+    check("start.ps1 容器 ID 判空", "$cids.Count -eq 0" in start_ps)
+    check("start.ps1 记录最后一次 inspect 输出", "$lastInspect" in start_ps
+          and "Last inspect" in start_ps)
+    check("start.ps1 inspect 失败继续重试",
+          'throw "docker inspect failed' not in start_ps and "no health status" not in start_ps)
+    check("start.ps1 捕获 inspect 异常", "PSNativeCommandUseErrorActionPreference" in start_ps
+          and "catch" in start_ps)
+    check("start.ps1 引号感知解析", "$value.IndexOf($first, 1)" in start_ps)
+    check("start.ps1 PORT 校验防溢出", "[int]::TryParse" in start_ps
+          and "$portNumber" in start_ps)
+
+    start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
+    check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
+    check("start.sh 不依赖 curl", "curl" not in start_sh)
+    check("start.sh 引号感知解析", "clean_env_value" in start_sh
+          and 'sed -E' in start_sh)
+    check("start.sh 校验数据目录属主与权限", "'%u:%g'" in start_sh and "[ ! -w data ]" in start_sh)
+    check("start.sh 属主不符可写时警告放行", "Warning: data/ owner" in start_sh
+          and "owner=$owner (container" in start_sh)
+
+    stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
+    check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)
+    check("stop.ps1 处理 docker 缺失", "ProgramW6432" in stop_ps)
+
+    stop_sh = (ROOT / "scripts" / "stop.sh").read_text("utf-8")
+    check("stop.sh 检查 compose", "docker compose version" in stop_sh)
+
+    gitattributes = (ROOT / ".gitattributes").read_text("utf-8")
+    check("Shell 脚本强制 LF", "*.sh text eol=lf" in gitattributes)
+
+    main_src = (ROOT / "app" / "main.py").read_text("utf-8")
+    check("启动入口支持 HOST", '"HOST"' in main_src)
+    check("启动入口校验 PORT", "Invalid PORT" in main_src)
+    config_src = (ROOT / "app" / "config.py").read_text("utf-8")
+    check("Ollama 地址可配置", "OLLAMA_BASE_URL" in config_src)
+    check("Ollama 地址回退 .env",
+          'os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")' in config_src)
+
+    from app.config import _clean_env_value, _normalize_ollama_base
+    check("env 值去引号与注释", _clean_env_value('"8100" # note') == "8100")
+    check("env 引号内 # 保留", _clean_env_value('"81 # 00"') == "81 # 00")
+    check("env 单侧引号保留", _clean_env_value("'unmatched") == "'unmatched")
+    check("env 裸 # 保留", _clean_env_value('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL fragment 不追加",
+          _normalize_ollama_base('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL path 正确追加",
+          _normalize_ollama_base('http://host/#frag') == 'http://host/v1#frag')
+
+
 def main() -> int:
     try:
         test_rules()
@@ -309,6 +397,7 @@ def main() -> int:
         test_locate_quote()
         test_api()
         test_jobs()
+        test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)
     print("\n" + ("ALL PASS" if not failures else "FAILED: " + ", ".join(failures)))
