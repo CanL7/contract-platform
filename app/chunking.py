@@ -108,17 +108,18 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
                 if piece:
                     chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
                     piece, piece_chars = [], 0
+                sep = " | "
                 start = 0
                 while start < len(line):
                     end = min(start + chunk_chars, len(line))
                     if end < len(line):
-                        cut = line.rfind(" | ", start, end)
+                        cut = line.rfind(sep, start, end)
                         if cut != -1 and cut > start:
-                            end = cut + 1
+                            end = cut
                     seg = line[start:end].strip()
                     if seg:
                         chunks.append(Chunk(len(chunks), page_number, page_number, seg))
-                    start = end
+                    start = end + (len(sep) if end < len(line) else 0)
                 continue
             if piece and piece_chars + len(line) + 1 > chunk_chars:
                 chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
