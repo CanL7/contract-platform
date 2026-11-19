@@ -1001,6 +1001,7 @@ async function confirmCandidates() {
     const title = $(`.candidate-title[data-index="${i}"]`).value.trim();
     const content = $(`.candidate-content[data-index="${i}"]`).value.trim();
     return {
+      index: i,  // 保留原始索引，便于按成功/失败定位候选
       title,
       content,
       scope: candidate.scope || 'general',
@@ -1033,12 +1034,23 @@ async function confirmCandidates() {
     const created = settle.filter((r) => r.status === 'fulfilled').length;
     const failed = settle.length - created;
     if (failed) {
-      showNotice('#ruleNotice', 'err', `已入库 ${created} 条，${failed} 条失败；请到规则列表检查后重试失败项`);
+      // 保留弹窗与原文输入：把已成功入库的候选从 state 中移除，仅在弹窗里留下失败项，
+      // 用户手改过的内容不丢失，可直接改完重试失败项（全成功后才关弹窗、清空原文）。
+      const failedCandidates = [];
+      settle.forEach((r, i) => {
+        if (r.status === 'fulfilled') return;
+        const original = state.candidates[chosen[i].index];
+        if (original) failedCandidates.push({ ...original, title: chosen[i].title, content: chosen[i].content });
+      });
+      state.candidates = failedCandidates;
+      renderCandidates();
+      $('#candidateTitle').textContent = `待重试候选 · ${state.candidates.length} 条`;
+      showNotice('#ruleNotice', 'err', `已入库 ${created} 条，${failed} 条失败；失败候选已保留，请修改后重试失败项`);
     } else {
       showNotice('#ruleNotice', '', `已从文档导入 ${created} 条草稿`);
+      closeCandidateModal();
+      $('#docImportText').value = '';
     }
-    closeCandidateModal();
-    $('#docImportText').value = '';
     await loadRules();
   } catch (error) {
     showNotice('#ruleNotice', 'err', error.message);
