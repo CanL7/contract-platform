@@ -39,7 +39,7 @@ contract-platform/
 └── config.json          模型与分块参数
 ```
 
-## 启动
+## 本地启动
 
 ```bash
 cd contract-platform
@@ -53,6 +53,71 @@ py -3.14 -m venv .venv
 ```
 
 打开 http://localhost:8100 。
+
+## 容器部署（推荐）
+
+前置条件：已安装 Docker Desktop / Docker Engine，并确认 `docker compose version` 可用。
+
+Windows PowerShell：
+
+```powershell
+cd contract-platform
+powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
+```
+
+macOS / Linux：
+
+```bash
+cd contract-platform
+bash scripts/start.sh
+```
+
+脚本会自动：从 `.env.example` 生成 `.env`（如果不存在）、构建镜像、后台启动容器、等待容器 healthcheck 变为 `healthy`。看到 `Service is up: http://localhost:<PORT>` 即可访问。
+
+- 健康检查：`http://localhost:<PORT>/api/health`
+- 端口：`.env` 中的 `PORT` 同时决定宿主端口和容器监听端口，默认 `8100`；修改后无需改代码或 Compose 文件
+- `.env` 值支持引号和行尾注释；仅当 `#` 前是空白时才视为注释，引号内的 `#` 会保留
+- 数据目录：宿主机 `./data` 挂载到容器 `/app/data`，SQLite、上传文件、导出文件都在这里，不会丢失
+- 容器以非 root 用户（UID 1000）运行；Linux 上若 `data/` 属主不是 1000:1000 但当前用户可写，脚本会警告后继续；若后续写入失败，执行 `sudo chown -R 1000:1000 data`
+- API Key：在 `.env` 里填 `DEEPSEEK_API_KEY`；不填则使用本地 Ollama
+- 停止服务（只停容器，不删镜像和数据）：
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1
+  ```
+
+  ```bash
+  bash scripts/stop.sh
+  ```
+
+### 可选：使用本地 Ollama
+
+Ollama 在 Compose 里是独立 profile，默认不启动，避免拉取大模型拖慢首次部署。
+
+容器内默认 `OLLAMA_BASE_URL` 指向宿主机：
+
+```text
+http://host.docker.internal:11434/v1
+```
+
+在 Windows/macOS 上 Docker Desktop 会自动提供该域名；Linux 上 Compose 已配置 `host-gateway`。
+
+本地直接运行 `python -m app.main` 时，默认仍使用 `config.json` 中的 `http://127.0.0.1:11434/v1`。`.env` 中的 `OLLAMA_BASE_URL` 可覆盖它，并支持引号和行尾注释；但 `.env.example` 默认把该行注释掉，避免用容器地址覆盖本地运行。
+
+如果要改用 Compose 里的 Ollama 容器，请在 `.env` 中覆盖：
+
+```text
+OLLAMA_BASE_URL=http://ollama:11434/v1
+```
+
+然后启动 profile：
+
+```bash
+docker compose --profile ollama up -d
+docker compose exec ollama ollama pull qwen3:8b-8k
+```
+
+容器化部署从启动到健康检查通过通常 1–3 分钟；首次构建需要下载基础镜像和 Python 依赖。
 
 ## 界面
 

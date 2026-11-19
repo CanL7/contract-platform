@@ -23,7 +23,7 @@ from app import queue, rules, store  # noqa: E402
 from app.api import app  # noqa: E402
 from app.chunking import split_pages  # noqa: E402
 from app.errors import PlatformError  # noqa: E402
-from app.extraction import merge, validate, verify_quote  # noqa: E402
+from app.extraction import locate_in_pages, locate_quote, merge, validate, verify_quote  # noqa: E402
 from app.parsers import parse_document  # noqa: E402
 
 SAMPLES = ROOT / "samples"
@@ -91,6 +91,41 @@ def test_parsers() -> None:
     check("分块保留页码", all(chunk.page_start >= 1 for chunk in chunks))
 
 
+def test_tables() -> None:
+    from app.parsers import TABLE_START, TABLE_END
+
+    # DOCX 表格：识别并还原为行结构，行 = 一条
+    docx = parse_document("purchase_sample.docx", (SAMPLES / "purchase_sample.docx").read_bytes())
+    check("DOCX 识别表格", docx.table_count >= 1, str(docx.table_count))
+    docx_text = "\n".join(page.text for page in docx.pages)
+    check("DOCX 表格还原行结构", "预付款 | 30%" in docx_text, docx_text[:120])
+    check("DOCX 表格标记完整", TABLE_START in docx_text and TABLE_END in docx_text)
+
+    # PDF 表格：识别并还原，且剔除散乱文字（正文不残留表格单元格短行）
+    pdf = parse_document("payment_table_sample.pdf", (SAMPLES / "payment_table_sample.pdf").read_bytes())
+    check("PDF 识别表格", pdf.table_count >= 1, str(pdf.table_count))
+    pdf_text = "\n".join(page.text for page in pdf.pages)
+    check("PDF 表格还原行结构", "第一期 | 2026-01-10" in pdf_text, pdf_text[:160])
+    # 表格区域不应再散落在正文（金额不应单独成行出现在标记外）
+    outside = pdf_text.split(TABLE_START)[0]
+    check("PDF 剔除表格散乱文字", "￥216,000.00" not in outside, outside[:120])
+
+    # 分块：表格行不拆散，作为完整 chunk 保留
+    docx_chunks = split_pages(docx.pages, 1800, 150, 40)
+    table_chunks = [c for c in docx_chunks if "预付款 | 30%" in c.text]
+    check("DOCX 分块保留表格整块", len(table_chunks) == 1, str(len(table_chunks)))
+    if table_chunks:
+        check("DOCX 表格行不拆散", "质保金 | 10%" in table_chunks[0].text,
+              table_chunks[0].text[:120])
+
+    pdf_chunks = split_pages(pdf.pages, 1800, 150, 40)
+    pdf_table_chunks = [c for c in pdf_chunks if "第一期 | 2026-01-10" in c.text]
+    check("PDF 分块保留表格整块", len(pdf_table_chunks) == 1, str(len(pdf_table_chunks)))
+    if pdf_table_chunks:
+        check("PDF 表格行不拆散", "第三期 | 2029-04-10" in pdf_table_chunks[0].text,
+              pdf_table_chunks[0].text[:120])
+
+
 def test_evidence_and_merge() -> None:
     source = "乙方逾期交付的，每逾期一日按合同总价的 0.5‰ 支付违约金。"
     check("证据命中", verify_quote("按合同总价的 0.5‰ 支付违约金", source)[0])
@@ -99,13 +134,14 @@ def test_evidence_and_merge() -> None:
 
     hits = [
         {"key": "amount", "value": "人民币柒拾贰万元整（￥720,000.00）", "quote": "合同总价为人民币柒拾贰万元整",
-         "page": 1, "verified": True},
+         "page": 1, "verified": True, "offsetStart": 10, "offsetEnd": 22},
         {"key": "payment", "value": "预付 30%", "quote": "支付合同总价的 30%", "page": 1, "verified": True},
         {"key": "payment", "value": "尾款 70%", "quote": "支付剩余 70%", "page": 2, "verified": True},
         {"key": "amount", "value": "编造的金额", "quote": "原文没有这句", "page": 1, "verified": False},
     ]
     fields, rejected, missing = merge(hits)
     check("合并多值", fields["payment"]["value"] == "预付 30%；尾款 70%", fields["payment"]["value"])
+    check("合并保留偏移", fields["amount"]["offsetStart"] == 10 and fields["amount"]["offsetEnd"] == 22)
     check("丢弃未回查候选", len(rejected) == 1)
     check("缺失字段", "breach" in missing)
 
@@ -114,6 +150,48 @@ def test_evidence_and_merge() -> None:
         "payment": {"value": "首付 20,000 元；尾款 50,000 元"},
     })
     check("付款合计校验", any("不一致" in warning for warning in warnings), str(warnings))
+
+
+def _utf16_slice(text: str, start: int, end: int) -> str:
+    """按 UTF-16 码元偏移切片，校验后端偏移与前端 String.slice 对齐。"""
+    return text.encode("utf-16-le")[start * 2:end * 2].decode("utf-16-le")
+
+
+def test_locate_quote() -> None:
+    page_text = "甲方：某公司\n乙方：另一公司\n合同总价为人民币柒拾贰万元整，分三期支付。"
+    target = "合同总价为人民币柒拾贰万元整"
+    hit = locate_quote(page_text, target)
+    check("定位精确区间", hit is not None and page_text[hit[0]:hit[1]] == target, str(hit))
+    cross_line = locate_quote(page_text, "某公司\n乙方")
+    check("定位跨行", cross_line is not None and page_text[cross_line[0]:cross_line[1]] == "某公司\n乙方",
+          str(cross_line))
+    flexible = locate_quote(page_text, "某公司 乙方")
+    check("定位空白弹性", flexible is not None and page_text[flexible[0]:flexible[1]] == "某公司\n乙方",
+          str(flexible))
+    check("定位未命中返回空", locate_quote(page_text, "原文没有这句") is None)
+
+    pages = {1: "第一页内容，合同总价另见下页。", 2: "第二页：合同总价为人民币壹万元整。"}
+    located = locate_in_pages(pages, 1, 2, 1, "合同总价为人民币壹万元整")
+    check("跨页定位到真实页", located is not None and located[0] == 2, str(located))
+    if located:
+        page, start, end = located
+        check("跨页区间正确", pages[page][start:end] == "合同总价为人民币壹万元整", str(located))
+    check("跨页未命中返回空", locate_in_pages(pages, 1, 2, 1, "原文没有这句") is None)
+
+    ellipsis_text = "甲方应支付…中间…乙方开票…结尾…乙方收款。"
+    ellipsis = locate_quote(ellipsis_text, "甲方…乙方")
+    check("省略号最小匹配", ellipsis is not None
+          and _utf16_slice(ellipsis_text, ellipsis[0], ellipsis[1]) == "甲方应支付…中间…乙方",
+          str(ellipsis))
+    check("尾段在前段之前返回空",
+          locate_quote("乙方应开具发票。中间内容。甲方应支付价款。", "甲方…乙方") is None)
+    check("省略号间隔超限返回空",
+          locate_quote("甲方" + "无" * 60 + "乙方", "甲方…乙方") is None)
+
+    rare = "𠮷𠮷" + target
+    rare_hit = locate_quote(rare, target)
+    check("UTF-16 码元偏移", rare_hit is not None
+          and _utf16_slice(rare, rare_hit[0], rare_hit[1]) == target, str(rare_hit))
 
 
 def test_api() -> None:
@@ -130,6 +208,11 @@ def test_api() -> None:
 
         detail = client.get(f"/api/documents/{document_id}").json()
         check("文档详情", detail["document"]["id"] == document_id)
+
+        text_page = client.get(f"/api/documents/{document_id}/text?page=1").json()
+        check("原文接口", text_page.get("page") == 1 and len(text_page.get("text", "")) > 0)
+        out_of_range = client.get(f"/api/documents/{document_id}/text?page=99")
+        check("原文接口页码越界", out_of_range.status_code == 404)
 
         rule_list = client.get("/api/rules").json()["rules"]
         check("规则接口", len(rule_list) >= 4)
@@ -248,14 +331,105 @@ def test_jobs() -> None:
                   and "写库故障" in jobs[extra_job["id"]]["error"])
 
 
+def test_deploy_files() -> None:
+    dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
+    check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 非 root 用户", "USER appuser" in dockerfile and "useradd" in dockerfile)
+    check("Dockerfile 动态健康检查",
+          "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
+    check("Dockerfile 暴露端口", "EXPOSE 8100" in dockerfile)
+    check("Dockerfile 白名单复制", "COPY . ." not in dockerfile
+          and "COPY app/ ./app/" in dockerfile and "COPY web/ ./web/" in dockerfile)
+    check("Dockerfile 不复制 samples", "COPY samples/" not in dockerfile)
+
+    compose = (ROOT / "docker-compose.yml").read_text("utf-8")
+    check("Compose 端口变量化", "${PORT:-8100}:${PORT:-8100}" in compose)
+    check("Compose 容器端口变量化", "PORT: ${PORT:-8100}" in compose)
+    check("Compose 数据挂载", "./data:/app/data" in compose)
+    check("Compose 应用监听", "HOST: 0.0.0.0" in compose)
+    check("Compose Ollama profile", "profiles:" in compose and "ollama" in compose)
+    check("Compose Ollama 默认宿主地址", "host.docker.internal:11434/v1" in compose)
+    check("Compose host-gateway", "host-gateway" in compose)
+    check("Compose 健康检查", "healthcheck:" in compose and "/api/health" in compose)
+
+    dockerignore = (ROOT / ".dockerignore").read_text("utf-8")
+    for token in (".venv/", "data/", ".env", "*.db", ".ruff_cache/", "dist/", "build/"):
+        check(f"Dockerignore 排除 {token}", token in dockerignore)
+
+    env_example = (ROOT / ".env.example").read_text("utf-8")
+    check("env 示例包含 PORT", "PORT=8100" in env_example)
+    check("env 示例 Ollama 默认宿主地址", "host.docker.internal:11434/v1" in env_example)
+    check("env 示例不覆盖本地 Ollama 地址",
+          not any(line.strip().startswith("OLLAMA_BASE_URL=")
+                  for line in env_example.splitlines()))
+
+    for script in ("scripts/start.ps1", "scripts/start.sh", "scripts/stop.ps1", "scripts/stop.sh"):
+        check(f"脚本存在 {script}", (ROOT / script).exists())
+
+    start_ps = (ROOT / "scripts" / "start.ps1").read_text("utf-8")
+    check("start.ps1 使用容器健康状态", "State.Health.Status" in start_ps)
+    check("start.ps1 不依赖 Invoke-WebRequest", "Invoke-WebRequest" not in start_ps)
+    check("start.ps1 处理 docker 缺失", "ProgramW6432" in start_ps)
+    check("start.ps1 容器 ID 判空", "$cids.Count -eq 0" in start_ps)
+    check("start.ps1 记录最后一次 inspect 输出", "$lastInspect" in start_ps
+          and "Last inspect" in start_ps)
+    check("start.ps1 inspect 失败继续重试",
+          'throw "docker inspect failed' not in start_ps and "no health status" not in start_ps)
+    check("start.ps1 捕获 inspect 异常", "PSNativeCommandUseErrorActionPreference" in start_ps
+          and "catch" in start_ps)
+    check("start.ps1 引号感知解析", "$value.IndexOf($first, 1)" in start_ps)
+    check("start.ps1 PORT 校验防溢出", "[int]::TryParse" in start_ps
+          and "$portNumber" in start_ps)
+
+    start_sh = (ROOT / "scripts" / "start.sh").read_text("utf-8")
+    check("start.sh 使用容器健康状态", "State.Health.Status" in start_sh)
+    check("start.sh 不依赖 curl", "curl" not in start_sh)
+    check("start.sh 引号感知解析", "clean_env_value" in start_sh
+          and 'sed -E' in start_sh)
+    check("start.sh 校验数据目录属主与权限", "'%u:%g'" in start_sh and "[ ! -w data ]" in start_sh)
+    check("start.sh 属主不符可写时警告放行", "Warning: data/ owner" in start_sh
+          and "owner=$owner (container" in start_sh)
+
+    stop_ps = (ROOT / "scripts" / "stop.ps1").read_text("utf-8")
+    check("stop.ps1 检查退出码", "LASTEXITCODE" in stop_ps)
+    check("stop.ps1 处理 docker 缺失", "ProgramW6432" in stop_ps)
+
+    stop_sh = (ROOT / "scripts" / "stop.sh").read_text("utf-8")
+    check("stop.sh 检查 compose", "docker compose version" in stop_sh)
+
+    gitattributes = (ROOT / ".gitattributes").read_text("utf-8")
+    check("Shell 脚本强制 LF", "*.sh text eol=lf" in gitattributes)
+
+    main_src = (ROOT / "app" / "main.py").read_text("utf-8")
+    check("启动入口支持 HOST", '"HOST"' in main_src)
+    check("启动入口校验 PORT", "Invalid PORT" in main_src)
+    config_src = (ROOT / "app" / "config.py").read_text("utf-8")
+    check("Ollama 地址可配置", "OLLAMA_BASE_URL" in config_src)
+    check("Ollama 地址回退 .env",
+          'os.environ.get("OLLAMA_BASE_URL") or FILE_ENV.get("OLLAMA_BASE_URL")' in config_src)
+
+    from app.config import _clean_env_value, _normalize_ollama_base
+    check("env 值去引号与注释", _clean_env_value('"8100" # note') == "8100")
+    check("env 引号内 # 保留", _clean_env_value('"81 # 00"') == "81 # 00")
+    check("env 单侧引号保留", _clean_env_value("'unmatched") == "'unmatched")
+    check("env 裸 # 保留", _clean_env_value('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL fragment 不追加",
+          _normalize_ollama_base('http://x/v1#frag') == 'http://x/v1#frag')
+    check("Ollama URL path 正确追加",
+          _normalize_ollama_base('http://host/#frag') == 'http://host/v1#frag')
+
+
 def main() -> int:
     try:
         test_rules()
         test_parsers()
+        test_tables()
         test_evidence_and_merge()
+        test_locate_quote()
         test_api()
         test_extraction_history()
         test_jobs()
+        test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)
     print("\n" + ("ALL PASS" if not failures else "FAILED: " + ", ".join(failures)))
