@@ -130,6 +130,25 @@ def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
     return None
 
 
+def locate_in_pages(
+    pages: dict[int, str],
+    page_start: int,
+    page_end: int,
+    preferred_page: int,
+    quote: str,
+) -> tuple[int, int, int] | None:
+    """跨页查找 quote，返回 (页码, start, end)；优先 LLM 给出的页。"""
+    candidates = [preferred_page]
+    candidates.extend(
+        page for page in range(page_start, page_end + 1) if page != preferred_page
+    )
+    for page in candidates:
+        offset = locate_quote(pages.get(page, ""), quote)
+        if offset:
+            return page, offset[0], offset[1]
+    return None
+
+
 def parse_json_block(text: str) -> Any:
     cleaned = re.sub(r"```(?:json)?|```", "", text or "").strip()
     start, end = cleaned.find("{"), cleaned.rfind("}")
@@ -165,14 +184,25 @@ class Extractor:
             page = getattr(hit, "page", None)
             if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
                 page = chunk.page_start
-            # 只在单页 chunk 内定位偏移：跨页 chunk 的 quote 可能落在其它页，
-            # 按 page_start 去整页找会错位或误匹配，宁可不给偏移让前端展示整页。
-            single_page = chunk.page_start == chunk.page_end
-            offset = locate_quote(self.pages.get(page, ""), quote) if (verified and single_page) else None
+            located = (
+                locate_in_pages(
+                    self.pages,
+                    chunk.page_start,
+                    chunk.page_end,
+                    page,
+                    quote,
+                )
+                if verified
+                else None
+            )
+            if located:
+                page, offset_start, offset_end = located
+            else:
+                offset_start = offset_end = None
             results.append({"key": key, "value": value, "quote": quote, "page": page,
                             "chunk": chunk.index, "verified": verified, "reason": reason,
-                            "offsetStart": offset[0] if offset else None,
-                            "offsetEnd": offset[1] if offset else None})
+                            "offsetStart": offset_start,
+                            "offsetEnd": offset_end})
         return results
 
     def _fallback(self, system: str, chunk: Chunk) -> list[FieldHit]:

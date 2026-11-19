@@ -23,7 +23,7 @@ from app import queue, rules, store  # noqa: E402
 from app.api import app  # noqa: E402
 from app.chunking import split_pages  # noqa: E402
 from app.errors import PlatformError  # noqa: E402
-from app.extraction import locate_quote, merge, validate, verify_quote  # noqa: E402
+from app.extraction import locate_in_pages, locate_quote, merge, validate, verify_quote  # noqa: E402
 from app.parsers import parse_document  # noqa: E402
 
 SAMPLES = ROOT / "samples"
@@ -169,6 +169,14 @@ def test_locate_quote() -> None:
     check("定位空白弹性", flexible is not None and page_text[flexible[0]:flexible[1]] == "某公司\n乙方",
           str(flexible))
     check("定位未命中返回空", locate_quote(page_text, "原文没有这句") is None)
+
+    pages = {1: "第一页内容，合同总价另见下页。", 2: "第二页：合同总价为人民币壹万元整。"}
+    located = locate_in_pages(pages, 1, 2, 1, "合同总价为人民币壹万元整")
+    check("跨页定位到真实页", located is not None and located[0] == 2, str(located))
+    if located:
+        page, start, end = located
+        check("跨页区间正确", pages[page][start:end] == "合同总价为人民币壹万元整", str(located))
+    check("跨页未命中返回空", locate_in_pages(pages, 1, 2, 1, "原文没有这句") is None)
 
     ellipsis_text = "甲方应支付…中间…乙方开票…结尾…乙方收款。"
     ellipsis = locate_quote(ellipsis_text, "甲方…乙方")
