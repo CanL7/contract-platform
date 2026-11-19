@@ -24,6 +24,10 @@
       <span>模型</span>
       <select id="extractModel" aria-label="抽取模型"></select>
     </label>
+    <label class="model-picker">
+      <span>模板</span>
+      <select id="extractTemplate" aria-label="字段模板"></select>
+    </label>
     <label class="button primary" for="fileInput">批量上传合同</label>
     <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" multiple hidden />
   </div>
@@ -163,6 +167,26 @@
     <div class="modal-foot">
       <button class="button ghost" id="modalCancel" type="button">取消</button>
       <button class="button primary" id="modalSave" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="templateModal" class="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <h2 id="templateModalTitle">新建模板</h2>
+      <button class="icon-btn" id="templateClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="form-row">名称<input id="templateName" class="text" /></label>
+      <label class="form-row">字段（每行一个：key|标签|提示|多值 y/n）
+        <textarea id="templateFields" rows="10"></textarea>
+      </label>
+      <p class="hint">key 需小写字母开头，只能含小写字母、数字、下划线；内置模板可编辑但不可删除。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="button ghost" id="templateCancel" type="button">取消</button>
+      <button class="button primary" id="templateSave" type="button">保存</button>
     </div>
   </div>
 </div>

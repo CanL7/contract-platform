@@ -22,6 +22,7 @@ from . import queue
 from . import rule_history
 from . import rules as rule_engine
 from . import store
+from . import templates
 from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
                      provider_key, save_settings, settings)
 from .errors import PlatformError
@@ -66,6 +67,48 @@ async def read_json(request: Request) -> dict[str, Any]:
     if not isinstance(body, dict):
         raise PlatformError(400, "invalid_json", "请求体必须是 JSON 对象")
     return body
+
+
+@app.get("/api/templates")
+async def list_templates():
+    return {"templates": store.list_templates()}
+
+
+@app.post("/api/templates")
+async def create_template(request: Request):
+    body = await read_json(request)
+    name = str(body.get("name") or "").strip()
+    if not name:
+        raise PlatformError(400, "invalid_template_name", "模板名称不能为空")
+    fields = templates.normalize_fields(body.get("fields"))
+    created = store.create_template(name, fields)
+    return JSONResponse(status_code=201, content={"ok": True, "template": created})
+
+
+@app.put("/api/templates/{template_id}")
+async def update_template(template_id: str, request: Request):
+    body = await read_json(request)
+    current = store.get_template(template_id)
+    if not current:
+        raise PlatformError(404, "template_not_found", "字段模板不存在")
+    name = str(body["name"] if "name" in body else current["name"]).strip()
+    if not name:
+        raise PlatformError(400, "invalid_template_name", "模板名称不能为空")
+    raw_fields = body["fields"] if "fields" in body else current["fields"]
+    fields = templates.normalize_fields(raw_fields)
+    updated = store.update_template(template_id, name, fields)
+    return {"ok": True, "template": updated}
+
+
+@app.delete("/api/templates/{template_id}")
+async def delete_template(template_id: str):
+    current = store.get_template(template_id)
+    if not current:
+        raise PlatformError(404, "template_not_found", "字段模板不存在")
+    if current["builtin"]:
+        raise PlatformError(400, "builtin_template", "内置模板不能删除")
+    store.delete_template(template_id)
+    return {"ok": True}
 
 
 @app.get("/api/health")
@@ -234,7 +277,13 @@ async def run_extraction(request: Request, document_id: str):
         raise PlatformError(404, "document_not_found", "文档不存在")
     if queue.active_job(document_id):
         raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
-    jobs = queue.enqueue([document_id], body.get("model"), str(body.get("scope") or "general"))
+    template_id = body.get("templateId")
+    if template_id and not store.get_template(str(template_id)):
+        raise PlatformError(404, "template_not_found", "字段模板不存在")
+    jobs = queue.enqueue(
+        [document_id], body.get("model"), str(body.get("scope") or "general"),
+        str(template_id) if template_id else None,
+    )
     if not jobs:
         raise PlatformError(409, "extraction_in_progress", "该文档已在抽取队列中，请等待当前任务完成")
     return JSONResponse(status_code=202, content={"ok": True, "job": jobs[0]})
@@ -256,7 +305,13 @@ async def create_jobs(request: Request):
     missing = [document_id for document_id in document_ids if document_id not in names]
     if missing:
         raise PlatformError(404, "document_not_found", f"文档不存在：{missing[0]}")
-    jobs = queue.enqueue(document_ids, body.get("model"), str(body.get("scope") or "general"))
+    template_id = body.get("templateId")
+    if template_id and not store.get_template(str(template_id)):
+        raise PlatformError(404, "template_not_found", "字段模板不存在")
+    jobs = queue.enqueue(
+        document_ids, body.get("model"), str(body.get("scope") or "general"),
+        str(template_id) if template_id else None,
+    )
     return JSONResponse(
         status_code=202,
         content={"ok": True, "jobs": jobs, "skipped": len(document_ids) - len(jobs)},
@@ -310,11 +365,13 @@ async def review_extraction(request: Request, extraction_id: str):
     extraction = store.get_extraction(extraction_id)
     if not extraction:
         raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
+    fields_spec = _extraction_fields(extraction)
+    labels = {item["key"]: item["label"] for item in fields_spec}
     body = await read_json(request)
     raw = body.get("corrections") if isinstance(body.get("corrections"), dict) else {}
     corrections: dict[str, Any] = {}
     for key, value in raw.items():
-        if key not in FIELD_LABELS:
+        if key not in labels:
             continue
         text = "" if value is None else str(value).strip()
         if not text:
@@ -322,7 +379,7 @@ async def review_extraction(request: Request, extraction_id: str):
             continue
         previous = extraction["fields"].get(key) or {}
         extraction["fields"][key] = {
-            "label": FIELD_LABELS[key],
+            "label": labels[key],
             "value": text,
             "quote": previous.get("quote") or "",
             "page": previous.get("page"),
@@ -332,21 +389,39 @@ async def review_extraction(request: Request, extraction_id: str):
             "reviewed": True,
         }
         corrections[key] = text
-    extraction["missing"] = [key for key in FIELD_LABELS if key not in extraction["fields"]]
+    extraction["missing"] = [key for key in labels if key not in extraction["fields"]]
     store.save_extraction(extraction)
     review = store.add_review(extraction_id, corrections, str(body.get("note") or ""))
     return {"ok": True, "extraction": extraction, "review": review}
 
 
+def _extraction_fields(extraction: dict[str, Any]) -> list[dict[str, Any]]:
+    """取该次抽取使用的模板字段；找不到模板时退回内置字段。"""
+    template_id = extraction.get("templateId")
+    template = store.get_template(template_id) if template_id else None
+    if template:
+        return template["fields"]
+    # 模板已被删除时，按结果里已有的字段恢复，保证复核与导出不丢自定义字段
+    existing = extraction.get("fields") or {}
+    if existing:
+        return [
+            {"key": key, "label": (value or {}).get("label", key), "hint": "",
+             "multi": False, "order": index}
+            for index, (key, value) in enumerate(existing.items())
+        ]
+    return templates.default_fields()
+
+
 def _export_rows(document: dict[str, Any], extraction: dict[str, Any]) -> list[list[Any]]:
     rows: list[list[Any]] = [["字段", "取值", "页码", "原文引用", "人工复核"]]
-    for key, label in FIELD_LABELS.items():
-        item = extraction["fields"].get(key)
-        if not item:
+    for spec in _extraction_fields(extraction):
+        key, label = spec["key"], spec["label"]
+        cell = extraction["fields"].get(key)
+        if not cell:
             rows.append([label, "", "", "", ""])
             continue
-        rows.append([label, item.get("value", ""), item.get("page") or "",
-                     item.get("quote", ""), "是" if item.get("reviewed") else ""])
+        rows.append([label, cell.get("value", ""), cell.get("page") or "",
+                     cell.get("quote", ""), "是" if cell.get("reviewed") else ""])
     return rows
 
 

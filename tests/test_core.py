@@ -90,6 +90,11 @@ def test_parsers() -> None:
     check("长文本分块", len(chunks) >= 2, str(len(chunks)))
     check("分块保留页码", all(chunk.page_start >= 1 for chunk in chunks))
 
+    for name, pages in (("lease_gf2000_0602.pdf", 3), ("furniture_gf2000_0105.pdf", 2)):
+        real = parse_document(name, (SAMPLES / "real" / name).read_bytes())
+        check(f"真实版式解析 {name}", len(real.pages) == pages and real.chars > 300,
+              f"{len(real.pages)}页/{real.chars}字")
+
 
 def test_tables() -> None:
     from app.parsers import TABLE_START, TABLE_END
@@ -155,6 +160,65 @@ def test_evidence_and_merge() -> None:
 def _utf16_slice(text: str, start: int, end: int) -> str:
     """按 UTF-16 码元偏移切片，校验后端偏移与前端 String.slice 对齐。"""
     return text.encode("utf-16-le")[start * 2:end * 2].decode("utf-16-le")
+
+
+def test_templates() -> None:
+    from app import templates
+
+    default = store.default_template()
+    check("内置模板存在", bool(default) and len(default["fields"]) == 12 and default["builtin"])
+
+    try:
+        templates.normalize_fields([{"key": "BadKey", "label": "x"}])
+        check("字段 key 校验", False)
+    except PlatformError:
+        check("字段 key 校验", True)
+
+    fields = templates.normalize_fields([
+        {"key": "lessor", "label": "出租人", "hint": "甲方全称"},
+        {"key": "rent", "label": "租金", "hint": "每月租金", "multi": True},
+    ])
+    check("字段规范化", [item["key"] for item in fields] == ["lessor", "rent"])
+
+    hits = [
+        {"key": "lessor", "value": "张伟", "quote": "甲方（出租人）：张伟", "page": 1, "verified": True},
+        {"key": "rent", "value": "每月 4,500 元", "quote": "每月人民币肆仟伍佰元整", "page": 1, "verified": True},
+        {"key": "rent", "value": "每季 13,500 元", "quote": "每季度人民币壹万叁仟伍佰元整", "page": 1, "verified": True},
+    ]
+    merged, _rejected, missing = merge(hits, fields)
+    check("自定义模板合并", merged["lessor"]["label"] == "出租人" and "13,500" in merged["rent"]["value"])
+    check("自定义模板不缺字段", "lessor" not in missing and "rent" not in missing)
+
+    from app.extraction import coerce_hit_keys
+
+    payload = {"fields": [{"key": "出租人", "value": "张伟", "quote": "甲方（出租人）：张伟", "page": 1}]}
+    coerced = coerce_hit_keys(payload, fields)
+    check("标签映射回 key", coerced["fields"][0]["key"] == "lessor", coerced["fields"][0]["key"])
+
+    with TestClient(app) as client:
+        listed = client.get("/api/templates").json()["templates"]
+        check("模板列表", any(item["builtin"] for item in listed))
+
+        created = client.post("/api/templates", json={"name": "租赁合同", "fields": fields})
+        check("新建模板", created.status_code == 201
+              and created.json()["template"]["version"] == 1, created.text[:120])
+        template_id = created.json()["template"]["id"]
+
+        updated = client.put(f"/api/templates/{template_id}", json={"name": "租赁合同 v2"})
+        check("更新模板版本递增", updated.status_code == 200
+              and updated.json()["template"]["version"] == 2)
+        check("空字段列表返回 400",
+              client.put(f"/api/templates/{template_id}", json={"fields": []}).status_code == 400)
+        check("空名称返回 400",
+              client.put(f"/api/templates/{template_id}", json={"name": "   "}).status_code == 400)
+
+        document = store.create_document("demo.txt", "text", 1, 10, str(SAMPLES / "purchase_sample.txt"))
+        job = store.create_jobs([document["id"]], None, "general", template_id)[0]
+        check("任务记录模板", store.get_job(job["id"])["templateId"] == template_id)
+        store.delete_document(document["id"])
+
+        check("内置模板禁止删除", client.delete("/api/templates/tpl-default").status_code == 400)
+        check("删除模板", client.delete(f"/api/templates/{template_id}").status_code == 200)
 
 
 def test_locate_quote() -> None:
@@ -249,7 +313,8 @@ def test_extraction_history() -> None:
 def test_jobs() -> None:
     calls: list[str] = []
 
-    def fake_extract(document_id: str, model: str | None, scope: str = "general") -> dict:
+    def fake_extract(document_id: str, model: str | None, scope: str = "general",
+                     template_id: str | None = None) -> dict:
         calls.append(document_id)
         if len(calls) == 2:
             raise RuntimeError("临时故障")
@@ -425,6 +490,7 @@ def main() -> int:
         test_parsers()
         test_tables()
         test_evidence_and_merge()
+        test_templates()
         test_locate_quote()
         test_api()
         test_extraction_history()

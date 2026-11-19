@@ -1025,6 +1025,10 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
   .doc-head h2 { font-size: 22px; }
 }
 
+.settings-row .row-actions { display: flex; gap: 8px; }
+
+.modal-body .hint { margin: 0; font-size: 12px; color: var(--ink-faint); }
+
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }

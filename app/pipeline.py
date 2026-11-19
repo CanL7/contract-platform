@@ -17,11 +17,21 @@ from .llm import build_llm
 from .parsers import parse_document
 
 
-def extract_document(document_id: str, model_alias: str | None, scope: str = "general") -> dict[str, Any]:
+def extract_document(
+    document_id: str,
+    model_alias: str | None,
+    scope: str = "general",
+    template_id: str | None = None,
+) -> dict[str, Any]:
     started = time.time()
     document = store.get_document(document_id)
     if not document:
         raise PlatformError(404, "document_not_found", "文档不存在")
+
+    template = store.get_template(template_id) if template_id else store.default_template()
+    if not template:
+        raise PlatformError(404, "template_not_found", "字段模板不存在")
+    fields_spec = template["fields"]
 
     path = Path(document["storedPath"])
     if not path.exists():
@@ -37,7 +47,11 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
 
     pages_by_number = {page.number: page.text for page in parsed.pages}
     choice = resolve_model(model_alias)
-    extractor = Extractor(build_llm(choice, int(CONFIG["maxTokens"])), pages_by_number)
+    extractor = Extractor(
+        build_llm(choice, int(CONFIG["maxTokens"])),
+        pages_by_number,
+        fields_spec,
+    )
 
     per_chunk_rules: dict[int, list[dict[str, Any]]] = {}
     rule_index: dict[str, dict[str, Any]] = {}
@@ -83,7 +97,7 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
     if failures:
         warnings.append(f"{len(failures)}/{len(chunks)} 个片段抽取失败，结果可能不完整")
 
-    fields, rejected, missing = merge(hits)
+    fields, rejected, missing = merge(hits, fields_spec)
     warnings.extend(validate(fields))
 
     record = store.create_extraction({
@@ -103,6 +117,9 @@ def extract_document(document_id: str, model_alias: str | None, scope: str = "ge
             "failedChunks": len(failures),
         },
         "rules": [{"id": rule["id"], "title": rule["title"]} for rule in list(rule_index.values())[:20]],
+        "templateId": template["id"],
+        "templateName": template["name"],
+        "templateVersion": template["version"],
         "latencyMs": int((time.time() - started) * 1000),
     })
     return record
