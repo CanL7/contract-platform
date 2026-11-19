@@ -33,6 +33,26 @@ def test_header_footer_removal_keeps_table_blocks():
     assert "甲方 | 100" in merged
 
 
+def test_header_footer_removal_cleans_text_after_table():
+    """表格后面的正文与页码仍要参与清理，不能整段跳过"""
+    mock_pages = [
+        Page(
+            i + 1,
+            "XX公司采购合同\n"
+            "[表格]\n名称 | 金额\n甲方 | 100\n[/表格]\n"
+            f"第二条第{i + 1}项 付款进度说明\n"
+            f"第 {i + 1} 页",
+        )
+        for i in range(5)
+    ]
+    result = _remove_headers_footers(mock_pages)
+    assert "XX公司采购合同" not in result[0].text
+    assert "第 1 页" not in result[0].text
+    assert "[表格]" in result[0].text
+    assert "[/表格]" in result[0].text
+    assert "第二条第1项 付款进度说明" in result[0].text
+
+
 def test_header_footer_removal():
     """版式1：单栏带页眉页脚+页码"""
     mock_pages = [
@@ -79,6 +99,7 @@ def test_multi_column():
 if __name__ == "__main__":
     test_header_footer_removal()
     test_header_footer_removal_keeps_table_blocks()
+    test_header_footer_removal_cleans_text_after_table()
     test_line_break_merge()
     test_multi_column()
     print("\n🎉 所有清洗单测通过")

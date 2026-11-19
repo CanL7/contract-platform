@@ -143,16 +143,7 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
         return page.get_text("text")
 
 
-def _split_table_tail(text: str) -> tuple[str, str]:
-    """把页文本拆成「正文」与「表格块尾部」。
-
-    _parse_pdf 会把表格块统一追加在页文本末尾，页眉页脚清理只应作用于正文；
-    否则表格块内的数据行与 [表格]/[/表格] 标记会被当成重复页脚整行删除。
-    """
-    index = text.find(TABLE_START)
-    if index < 0:
-        return text, ""
-    return text[:index].rstrip("\n"), text[index:]
+_TABLE_BLOCK_PATTERN = re.compile(r"\[表格\].*?\[/表格\]", re.S)
 
 
 def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) -> list[Page]:
@@ -170,7 +161,8 @@ def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) ->
 
     # 统计每页首尾行的出现频次（去重后统计，避免短页重叠重复计数）
     for page in pages:
-        body, _ = _split_table_tail(page.text)
+        # 表格块内的行不参与页眉页脚统计，否则表头/表格标记会被误判为全局页眉
+        body = _TABLE_BLOCK_PATTERN.sub("\n", page.text)
         lines = [line.strip() for line in body.split("\n") if line.strip()]
         if not lines:
             continue
@@ -187,25 +179,28 @@ def _remove_headers_footers(pages: list[Page], repeat_threshold: float = 0.7) ->
     # 逐页清理：仅在页面首尾边缘范围内删除页眉页脚与页码
     cleaned_pages = []
     for page in pages:
-        body, table_tail = _split_table_tail(page.text)
-        lines = body.split("\n")
+        lines = page.text.split("\n")
         filtered_lines = []
         total_lines = len(lines)
+        in_table = False
 
         for idx, line in enumerate(lines):
             stripped = line.strip()
+            if stripped == TABLE_START:
+                in_table = True
             # 仅在页面首尾各3行的范围内执行清理
             is_edge = idx < 3 or idx >= total_lines - 3
-            if is_edge:
+            # 表格块内的行与标记行不参与清理，避免破坏表格结构
+            if is_edge and not in_table:
                 if stripped in global_hf_lines:
                     continue
                 if _PAGE_NUM_PATTERN.match(stripped):
                     continue
             filtered_lines.append(line)
+            if stripped == TABLE_END:
+                in_table = False
 
         cleaned_text = "\n".join(filtered_lines).strip()
-        if table_tail:
-            cleaned_text = f"{cleaned_text}\n\n{table_tail}" if cleaned_text else table_tail
         cleaned_pages.append(Page(page.number, cleaned_text))
 
     return cleaned_pages
