@@ -145,6 +145,163 @@ def import_text(text: str, scope: str, fields: list[str], source: dict[str, Any]
     return result
 
 
+# ---------------------------------------------------------------------------
+# 文档导入：LLM 拆条（#21）
+# ---------------------------------------------------------------------------
+
+SPLIT_SYSTEM_PROMPT = (
+    "你是合同抽取规则整理助手。把用户给出的规范文档拆成一条条独立、可执行的抽取规则。\n"
+    "要求：\n"
+    "1. 每条规则只讲一件事，内容完整、脱离上下文也能理解。\n"
+    "2. 尽量保留原文措辞，不要臆造文档里没有的要求。\n"
+    "3. scope 只能从 general / procurement / service / lease 中选一个。\n"
+    "4. fields 只能从给定字段列表里选，无关就给空数组。\n"
+    "5. 只输出 JSON，不要解释："
+    '{"candidates":[{"title":"短标题","content":"完整规则内容",'
+    '"scope":"general","fields":["amount"],"confidence":0.9}]}。'
+)
+
+VALID_SCOPES = ("general", "procurement", "service", "lease")
+
+
+def _fallback_split(text: str, source: dict[str, Any]) -> list[dict[str, Any]]:
+    """LLM 不可用/解析失败时，按空行（再退回按行）切分成候选。"""
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", text or "") if block.strip()]
+    if len(blocks) < 2:
+        blocks = [line.strip() for line in (text or "").splitlines() if len(line.strip()) >= 8]
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for block in blocks:
+        content = re.sub(r"^\s*[（(]?\d+[)）.、]\s*", "", block).strip()
+        if len(content) < 6 or content in seen:
+            continue
+        seen.add(content)
+        candidates.append({
+            "title": content[:24],
+            "content": content,
+            "scope": "general",
+            "fields": [],
+            "source": source,
+            "confidence": 0.5,
+        })
+    return candidates
+
+
+def _normalize_candidates(payload: Any, source: dict[str, Any]) -> list[dict[str, Any]]:
+    """把模型输出的 JSON 清洗成合法候选列表，丢弃缺 content 的项。"""
+    if isinstance(payload, dict):
+        raw = payload.get("candidates")
+    else:
+        raw = payload
+    if not isinstance(raw, list):
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        content = str(item.get("content") or "").strip()
+        if len(content) < 6 or content in seen:
+            continue
+        seen.add(content)
+        fields = [name for name in (item.get("fields") or []) if name in FIELD_LABELS]
+        scope = str(item.get("scope") or "general")
+        if scope not in VALID_SCOPES:
+            scope = "general"
+        try:
+            confidence = float(item.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            confidence = 0.8
+        confidence = max(0.0, min(1.0, confidence))
+        candidates.append({
+            "title": str(item.get("title") or content[:24]).strip(),
+            "content": content,
+            "scope": scope,
+            "fields": fields,
+            "source": source,
+            "confidence": round(confidence, 2),
+        })
+    return candidates
+
+
+def _parse_candidates_payload(content: str) -> Any:
+    """解析模型输出中的候选数组，兼容重复的 ``candidates`` 键。
+
+    本地小模型偶尔会把一条规则写成一个独立的 ``"candidates"`` 键，
+    输出形如 ``{"candidates":[...],"candidates":[...]}``；标准 JSON 解析
+    只保留最后一个，导致只拆出一条。这里按出现顺序把每个 ``candidates``
+    数组各解析一次再合并，交由 ``_normalize_candidates`` 按内容去重。
+    正常单键输出行为不变。
+    """
+    import json as _json
+    from .extraction import parse_json_block
+
+    raw = (content or "").strip()
+    merged: list[Any] = []
+    for match in re.finditer(r'"candidates"\s*:\s*', raw):
+        try:
+            value, _ = _json.JSONDecoder().raw_decode(raw[match.end():])
+        except (ValueError, TypeError):
+            continue
+        if isinstance(value, list):
+            merged.extend(value)
+    if merged:
+        return merged
+    return parse_json_block(content)
+
+
+def split_candidates(text: str, source: dict[str, Any] | None = None,
+                     model_alias: str | None = None, llm: Any = None) -> dict[str, Any]:
+    """把规范文档用 LLM 拆成规则候选，仅返回不入库。
+
+    - llm 可注入（测试用 mock）；不传时按平台配置构建本地模型。
+    - 模型不可用或输出无法解析时，降级按空行切分，保证接口永远有结果。
+    - 返回的每条候选都带 source，满足验收“每条带来源”。
+    """
+    import json as _json
+
+    text = (text or "").strip()
+    if not text:
+        raise PlatformError(400, "invalid_text", "文档内容不能为空")
+    source = source or {"type": "import", "note": "文档导入"}
+    source = {**source, "type": source.get("type") or "import"}
+
+    # 模型客户端：优先用注入的，否则按平台配置构建
+    client = llm
+    if client is None:
+        from .config import CONFIG, resolve_model
+        from .llm import build_llm
+        client = build_llm(resolve_model(model_alias), int(CONFIG["maxTokens"]))
+
+    prompt = (
+        f"{SPLIT_SYSTEM_PROMPT}\n\n"
+        f"字段列表：{', '.join(FIELD_LABELS)}\n\n"
+        f"规范文档：\n<text>\n{text}\n</text>"
+    )
+    from langchain_core.messages import HumanMessage, SystemMessage
+    messages = [SystemMessage(SPLIT_SYSTEM_PROMPT), HumanMessage(prompt)]
+
+    try:
+        from .extraction import parse_json_block
+        try:
+            message = client.bind(response_format={"type": "json_object"}).invoke(messages)
+        except Exception:
+            message = client.invoke(messages)
+        content = message.content if isinstance(message.content, str) else str(message.content)
+        candidates = _normalize_candidates(_parse_candidates_payload(content), source)
+        if not candidates:
+            return {"candidates": _fallback_split(text, source), "method": "fallback",
+                    "warning": "模型未拆出有效规则，已按段落切分"}
+        return {"candidates": candidates, "method": "llm"}
+    except Exception as exc:  # noqa: BLE001 - 模型异常一律降级，不能让导入失败
+        return {
+            "candidates": _fallback_split(text, source),
+            "method": "fallback",
+            "warning": f"拆条模型不可用，已按段落切分：{type(exc).__name__} {str(exc)[:80]}",
+        }
+
+
 def search(text: str, scope: str | None = None, fields: list[str] | None = None,
            limit: int = 8) -> list[dict[str, Any]]:
     pool = [rule for rule in store.list_rules(scope=scope, status="active")]
