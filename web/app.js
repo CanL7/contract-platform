@@ -1039,8 +1039,15 @@ async function confirmCandidates() {
       const failedCandidates = [];
       settle.forEach((r, i) => {
         if (r.status === 'fulfilled') return;
-        const original = state.candidates[chosen[i].index];
-        if (original) failedCandidates.push({ ...original, title: chosen[i].title, content: chosen[i].content });
+        const original = state.candidates[chosen[i].index] || {};
+        failedCandidates.push({
+          ...original,
+          title: chosen[i].title,
+          content: chosen[i].content,
+          scope: chosen[i].scope,
+          fields: chosen[i].fields,
+          source: chosen[i].source
+        });
       });
       state.candidates = failedCandidates;
       renderCandidates();
