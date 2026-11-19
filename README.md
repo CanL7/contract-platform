@@ -151,7 +151,13 @@ docker compose exec ollama ollama pull qwen3:8b-8k
 - 并发上限由 `config.json` 的 `queueConcurrency` 控制，默认 2；`queuePollSeconds` 控制前端轮询间隔，默认 1 秒
 - 任务持久化在 SQLite（`jobs` 表）；服务重启后未完成任务会自动重新排队
 
-字段（12 个）：合同名称、甲方、乙方、标的与内容、合同金额、付款方式、履行期限、违约责任、解除条件、争议解决、生效条件、签署日期。
+### 字段模板
+
+- 内置「通用合同」模板包含 12 个字段：合同名称、甲方、乙方、标的与内容、合同金额、付款方式、履行期限、违约责任、解除条件、争议解决、生效条件、签署日期
+- 模板由字段列表组成，每个字段包含 `key`、标签、提示、是否多值；抽取时据此生成结构化输出 schema 与提示词，换合同类型不需要改代码
+- 上传区可切换模板；设置页可新建/编辑模板（key 用小写字母开头，仅含小写字母、数字、下划线）
+- 每次抽取记录 `templateId`、模板名与版本号，历史结果不受模板后续修改影响；内置模板可编辑但不可删除
+- 新建模板示例：`{"name":"租赁合同","fields":[{"key":"lessor","label":"出租人","hint":"甲方全称"}]}`
 
 可靠性设计：
 
@@ -165,12 +171,14 @@ docker compose exec ollama ollama pull qwen3:8b-8k
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/health` | 服务状态、模型、字段定义 |
+| GET/POST | `/api/templates` | 字段模板列表 / 新建 |
+| PUT/DELETE | `/api/templates/{id}` | 更新（版本 +1）/ 删除（内置模板不可删） |
 | GET | `/api/settings` | 渠道配置状态 |
 | POST | `/api/settings/provider` | 保存渠道 Key |
 | GET/POST | `/api/documents` | 列表 / 上传 |
 | GET/DELETE | `/api/documents/{id}` | 详情 / 删除 |
-| POST | `/api/documents/{id}/extract` | 202 入队抽取任务（可指定 model），返回 `job` |
-| POST | `/api/jobs` | 批量入队（最多 100 份），返回 `jobs` |
+| POST | `/api/documents/{id}/extract` | 202 入队抽取任务（可指定 `model`、`templateId`），返回 `job` |
+| POST | `/api/jobs` | 批量入队（最多 100 份，可指定 `templateId`），返回 `jobs` |
 | GET | `/api/jobs` | 任务列表与并发上限 |
 | GET | `/api/jobs/{id}` | 单个任务详情 |
 | POST | `/api/jobs/{id}/retry` | 重试失败任务 |
@@ -189,7 +197,7 @@ docker compose exec ollama ollama pull qwen3:8b-8k
 .venv/Scripts/python tests/test_core.py
 ```
 
-覆盖规则 CRUD/检索、PDF/DOCX/TXT 解析、扫描件报错、分块、证据回查、合并校验、上传与接口，以及批量队列的入队、成功、失败重试、取消与启动恢复。
+覆盖规则 CRUD/检索、字段模板 CRUD 与自定义字段合并、PDF/DOCX/TXT 解析、扫描件报错、分块、证据回查、合并校验、上传与接口，以及批量队列的入队、成功、失败重试、取消与启动恢复。
 
 ## 限制
 

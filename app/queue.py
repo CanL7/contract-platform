@@ -48,7 +48,8 @@ def _process_one() -> bool:
         return False
     try:
         extraction = extract_document(
-            job["documentId"], job.get("model"), job.get("scope") or "general"
+            job["documentId"], job.get("model"), job.get("scope") or "general",
+            job.get("templateId"),
         )
     except Exception as exc:  # noqa: BLE001 - 单任务失败要落库，不能打断队列
         logger.exception("抽取失败 job=%s", job["id"])
@@ -96,8 +97,8 @@ def stop() -> None:
 
 
 def enqueue(document_ids: list[str], model: str | None,
-            scope: str = "general") -> list[dict[str, Any]]:
-    return store.create_jobs(document_ids, model, scope)
+            scope: str = "general", template_id: str | None = None) -> list[dict[str, Any]]:
+    return store.create_jobs(document_ids, model, scope, template_id)
 
 
 def retry_job(job_id: str) -> dict[str, Any] | None:

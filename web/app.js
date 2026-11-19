@@ -17,6 +17,8 @@ const state = {
   viewingExtractionId: null,
   editingRule: null,
   historyRuleId: null,
+  templates: [],
+  editingTemplate: null,
   candidates: []
 };
 
@@ -74,7 +76,7 @@ function toast(text, kind = '') {
 
 async function init() {
   bindGlobal();
-  await Promise.all([loadHealth(), loadRules()]);
+  await Promise.all([loadHealth(), loadRules(), loadTemplates()]);
   await Promise.all([loadDocuments(true), loadJobs()]);
   const pollMs = Math.max(500, Number(state.health?.queuePollSeconds || 1) * 1000);
   setInterval(() => {
@@ -110,6 +112,123 @@ function fillModels(defaultModel) {
   }
 }
 
+async function loadTemplates() {
+  try {
+    const data = await api('/api/templates');
+    state.templates = data.templates || [];
+  } catch (_error) {
+    state.templates = [];
+  }
+  fillTemplateSelect();
+}
+
+function fillTemplateSelect() {
+  const select = $('#extractTemplate');
+  if (!select) return;
+  select.innerHTML = state.templates
+    .map((tpl) => `<option value="${esc(tpl.id)}">${esc(tpl.name)} v${tpl.version}</option>`)
+    .join('');
+  let saved = null;
+  try {
+    saved = localStorage.getItem('extractTemplateId');
+  } catch (_error) {
+    saved = null;
+  }
+  if (saved && state.templates.some((tpl) => tpl.id === saved)) select.value = saved;
+  select.onchange = () => {
+    try {
+      localStorage.setItem('extractTemplateId', select.value);
+    } catch (_error) {
+      /* 忽略隐私模式下的存储失败 */
+    }
+  };
+}
+
+function currentTemplateId() {
+  return $('#extractTemplate')?.value || null;
+}
+
+function templateLines(fields) {
+  return (fields || [])
+    .map((field) => [field.key, field.label, field.hint || '', field.multi ? 'y' : 'n'].join('|'))
+    .join('\n');
+}
+
+function parseTemplateLines(text) {
+  return String(text || '')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line, index) => {
+      const [key, label, hint, multi] = line.split('|').map((part) => (part || '').trim());
+      return {
+        key,
+        label: label || key,
+        hint: hint || label || key,
+        multi: /^(y|yes|是|1)$/i.test(multi || ''),
+        order: index
+      };
+    });
+}
+
+function openTemplateModal(template) {
+  state.editingTemplate = template || null;
+  $('#templateModalTitle').textContent = template ? `编辑模板 · ${template.name}` : '新建模板';
+  $('#templateName').value = template ? template.name : '';
+  $('#templateFields').value = template ? templateLines(template.fields) : '';
+  $('#templateModal').hidden = false;
+}
+
+function closeTemplateModal() {
+  $('#templateModal').hidden = true;
+}
+
+async function saveTemplate() {
+  const name = $('#templateName').value.trim();
+  const fields = parseTemplateLines($('#templateFields').value);
+  if (!name) {
+    toast('模板名称不能为空', 'err');
+    return;
+  }
+  if (!fields.length) {
+    toast('至少需要一个字段', 'err');
+    return;
+  }
+  try {
+    if (state.editingTemplate) {
+      await api(`/api/templates/${state.editingTemplate.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, fields })
+      });
+    } else {
+      await api('/api/templates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, fields })
+      });
+    }
+    closeTemplateModal();
+    await loadTemplates();
+    if (state.view === 'settings') await loadSettings();
+    toast('模板已保存');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
+async function removeTemplate(templateId) {
+  if (!window.confirm('删除后不能再选该模板，历史结果仍可查看。确定删除？')) return;
+  try {
+    await api(`/api/templates/${templateId}`, { method: 'DELETE' });
+    await loadTemplates();
+    if (state.view === 'settings') await loadSettings();
+    toast('已删除');
+  } catch (error) {
+    toast(error.message, 'err');
+  }
+}
+
 function bindGlobal() {
   $$('[data-view]').forEach((button) => {
     button.addEventListener('click', () => showView(button.dataset.view));
@@ -122,6 +241,9 @@ function bindGlobal() {
   $('#modalClose').addEventListener('click', closeModal);
   $('#modalCancel').addEventListener('click', closeModal);
   $('#modalSave').addEventListener('click', saveRule);
+  $('#templateClose').addEventListener('click', closeTemplateModal);
+  $('#templateCancel').addEventListener('click', closeTemplateModal);
+  $('#templateSave').addEventListener('click', saveTemplate);
   $('#compareClose').addEventListener('click', closeCompare);
   $('#compareA').addEventListener('change', renderCompare);
   $('#compareB').addEventListener('change', renderCompare);
@@ -142,7 +264,7 @@ function bindGlobal() {
   $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeHistoryModal(); closeTextModal(); closeCandidateModal(); closeCompare(); }
+    if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeTextModal(); closeCandidateModal(); closeCompare(); }
   });
 }
 
@@ -282,7 +404,7 @@ async function uploadBatch(files) {
     const queued = await api('/api/jobs', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ documentIds, model })
+      body: JSON.stringify({ documentIds, model, templateId: currentTemplateId() })
     });
     toast(queued.skipped
       ? `已加入队列 ${queued.jobs.length} 项，${queued.skipped} 项已在队列中`
@@ -474,6 +596,9 @@ function renderDetail(doc, extraction) {
   if (extraction) {
     facts.push(`<span>抽取于 <span class="num">${fmtDate(extraction.createdAt)}</span></span>`);
     facts.push(`<span>模型 <span class="num">${esc(extraction.modelUsed)}</span></span>`);
+    if (extraction.templateName) {
+      facts.push(`<span>模板 <span class="num">${esc(extraction.templateName)} v${extraction.templateVersion ?? 1}</span></span>`);
+    }
     facts.push(`<span><span class="num">${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}</span> 秒</span>`);
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
@@ -796,7 +921,7 @@ async function rerunExtraction(documentId) {
     await api(`/api/documents/${documentId}/extract`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model })
+      body: JSON.stringify({ model, templateId: currentTemplateId() })
     });
     toast('已重新排队抽取');
     await loadJobs();
@@ -1220,6 +1345,7 @@ async function searchRules() {
 async function loadSettings() {
   try {
     const data = await api('/api/settings');
+    await loadTemplates();
     const providerBlocks = Object.entries(data.providers).map(([name, provider]) => `
       <section class="settings-block">
         <h2>${esc(name)}</h2>
@@ -1247,12 +1373,42 @@ async function loadSettings() {
         </span>
       </div>`).join('');
 
+    const templateRows = state.templates.map((tpl) => `
+      <div class="settings-row">
+        <span>${esc(tpl.name)}
+          <span class="value">v${tpl.version} · ${tpl.fields.length} 字段${tpl.builtin ? ' · 内置' : ''}</span>
+        </span>
+        <span class="row-actions">
+          <button class="button small" data-template-edit="${esc(tpl.id)}" type="button">编辑</button>
+          ${tpl.builtin ? '' : `<button class="button small ghost" data-template-del="${esc(tpl.id)}" type="button">删除</button>`}
+        </span>
+      </div>`).join('');
+
     $('#settingsGrid').innerHTML = `${providerBlocks}
       <section class="settings-block wide">
         <h2>模型</h2>
         <div class="base">默认 ${esc(data.defaultModel)}，不可用时回退 ${esc(data.fallbackModel || '无')}</div>
         ${modelRows}
+      </section>
+      <section class="settings-block wide">
+        <h2>字段模板</h2>
+        <div class="base">上传与抽取时按所选模板生成字段，当前 ${state.templates.length} 个模板</div>
+        ${templateRows || '<div class="base">暂无模板</div>'}
+        <div class="row">
+          <button class="button small" id="newTemplateBtn" type="button">新建模板</button>
+        </div>
       </section>`;
+
+    $('#newTemplateBtn')?.addEventListener('click', () => openTemplateModal(null));
+    $('#settingsGrid').querySelectorAll('[data-template-edit]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const tpl = state.templates.find((item) => item.id === button.dataset.templateEdit);
+        if (tpl) openTemplateModal(tpl);
+      });
+    });
+    $('#settingsGrid').querySelectorAll('[data-template-del]').forEach((button) => {
+      button.addEventListener('click', () => removeTemplate(button.dataset.templateDel));
+    });
 
     $('#settingsGrid').querySelectorAll('[data-key-save]').forEach((button) => {
       button.addEventListener('click', async () => {

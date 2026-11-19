@@ -13,13 +13,13 @@ from langchain_openai import ChatOpenAI
 
 from .chunking import Chunk
 from .errors import PlatformError
-from .fields import (FIELD_HINTS, FIELD_KEYWORDS, FIELD_LABELS, MULTI_VALUE_KEYS,
-                     ChunkExtraction, FieldHit)
+from . import templates
 
 MAX_QUOTE_CHARS = 400
 
 
-def system_prompt(rules: list[dict[str, Any]]) -> str:
+def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | None = None) -> str:
+    fields = fields or templates.default_fields()
     lines = [
         "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守：",
         "1. 只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
@@ -30,8 +30,7 @@ def system_prompt(rules: list[dict[str, Any]]) -> str:
         "",
         "字段定义：",
     ]
-    for key, label in FIELD_LABELS.items():
-        lines.append(f"- {key}（{label}）：{FIELD_HINTS[key]}")
+    lines.extend(templates.prompt_lines(fields))
     if rules:
         lines.extend(["", "本次适用的抽取规则："])
         for rule in rules:
@@ -160,13 +159,21 @@ def parse_json_block(text: str) -> Any:
 
 
 class Extractor:
-    def __init__(self, llm: ChatOpenAI, pages: dict[int, str] | None = None):
+    def __init__(
+        self,
+        llm: ChatOpenAI,
+        pages: dict[int, str] | None = None,
+        fields: list[dict[str, Any]] | None = None,
+    ):
         self.llm = llm
         self.pages = pages or {}
-        self._structured = llm.with_structured_output(ChunkExtraction, method="function_calling")
+        self.fields = fields or templates.default_fields()
+        self.labels = templates.labels_map(self.fields)
+        self._model = templates.structured_model(self.fields)
+        self._structured = llm.with_structured_output(self._model, method="function_calling")
 
     def extract_chunk(self, chunk: Chunk, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        system = system_prompt(rules)
+        system = system_prompt(rules, self.fields)
         messages = [SystemMessage(system), HumanMessage(user_prompt(chunk))]
         try:
             hits = list(self._structured.invoke(messages).fields)
@@ -176,7 +183,7 @@ class Extractor:
         results: list[dict[str, Any]] = []
         for hit in hits:
             key = str(getattr(hit, "key", ""))
-            if key not in FIELD_LABELS:
+            if key not in self.labels:
                 continue
             value = str(getattr(hit, "value", "") or "").strip()
             quote = str(getattr(hit, "quote", "") or "").strip()
@@ -207,37 +214,45 @@ class Extractor:
                             "offsetEnd": offset_end})
         return results
 
-    def _fallback(self, system: str, chunk: Chunk) -> list[FieldHit]:
+    def _fallback(self, system: str, chunk: Chunk):
         prompt = (f"{user_prompt(chunk)}\n\n只输出 JSON："
                   '{"fields":[{"key":"字段名","value":"字段值","quote":"原文引用","page":页码}]}，'
                   '没有内容时输出 {"fields":[]}。不要输出解释。')
         try:
             message = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
             content = message.content if isinstance(message.content, str) else str(message.content)
-            return ChunkExtraction.model_validate(parse_json_block(content)).fields
+            return self._model.model_validate(parse_json_block(content)).fields
         except Exception as exc:
             raise PlatformError(502, "extraction_failed",
                                 f"结构化抽取失败：{type(exc).__name__} {str(exc)[:120]}") from exc
 
 
-def _score(hit: dict[str, Any]) -> float:
+def _score(hit: dict[str, Any], fields: list[dict[str, Any]]) -> float:
     text = f"{hit['value']} {hit['quote']}"
-    keywords = sum(1 for word in FIELD_KEYWORDS.get(hit["key"], ()) if word in text)
+    keywords = sum(1 for word in templates.keywords_for(hit["key"], fields) if word in text)
     return keywords * 2 + min(len(hit["value"]), 200) / 60 + min(len(hit["quote"]), 200) / 80
 
 
-def merge(hits: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+def merge(
+    hits: list[dict[str, Any]],
+    fields: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
+    fields = fields or templates.default_fields()
+    labels = templates.labels_map(fields)
+    multi = templates.multi_keys(fields)
     verified = [hit for hit in hits if hit["verified"]]
     rejected = [hit for hit in hits if not hit["verified"]]
     grouped: dict[str, list[dict[str, Any]]] = {}
     for hit in verified:
+        if hit["key"] not in labels:
+            continue
         grouped.setdefault(hit["key"], []).append(hit)
 
-    fields: dict[str, Any] = {}
+    result: dict[str, Any] = {}
     for key, items in grouped.items():
-        items.sort(key=_score, reverse=True)
+        items.sort(key=lambda item: _score(item, fields), reverse=True)
         best = items[0]
-        if key in MULTI_VALUE_KEYS:
+        if key in multi:
             values: list[str] = []
             for item in items:
                 if item["value"] not in values:
@@ -245,8 +260,8 @@ def merge(hits: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, An
             value = "；".join(values)
         else:
             value = best["value"]
-        fields[key] = {
-            "label": FIELD_LABELS[key],
+        result[key] = {
+            "label": labels[key],
             "value": value,
             "quote": best["quote"],
             "page": best["page"],
@@ -255,8 +270,8 @@ def merge(hits: list[dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, An
             "verified": True,
             "candidates": len(items),
         }
-    missing = [key for key in FIELD_LABELS if key not in fields]
-    return fields, rejected, missing
+    missing = [item["key"] for item in fields if item["key"] not in result]
+    return result, rejected, missing
 
 
 def money_values(text: str) -> list[float]:

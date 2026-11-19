@@ -78,6 +78,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     FOREIGN KEY (document_id) REFERENCES documents(id)
 );
 
+CREATE TABLE IF NOT EXISTS templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    fields_json TEXT NOT NULL,
+    builtin INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_extractions_document ON extractions(document_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_extraction ON reviews(extraction_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
@@ -108,6 +118,47 @@ def db() -> Iterator[sqlite3.Connection]:
 def init_db() -> None:
     with db() as connection:
         connection.executescript(SCHEMA)
+        _migrate_columns(connection)
+        _seed_default_template(connection)
+
+
+def _migrate_columns(connection: sqlite3.Connection) -> None:
+    """老库平滑升级：补模板相关列。"""
+    wanted = {
+        "extractions": ("template_id TEXT", "template_name TEXT", "template_version INTEGER"),
+        "jobs": ("template_id TEXT",),
+    }
+    for table, columns in wanted.items():
+        existing = {
+            row["name"]
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for column in columns:
+            name = column.split()[0]
+            if name not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+
+
+def _seed_default_template(connection: sqlite3.Connection) -> None:
+    from . import templates
+
+    exists = connection.execute(
+        "SELECT 1 FROM templates WHERE id = ?", (templates.DEFAULT_TEMPLATE_ID,)
+    ).fetchone()
+    if exists:
+        return
+    stamp = now()
+    connection.execute(
+        "INSERT INTO templates (id, name, version, fields_json, builtin, created_at, updated_at)"
+        " VALUES (?, ?, 1, ?, 1, ?, ?)",
+        (
+            templates.DEFAULT_TEMPLATE_ID,
+            templates.DEFAULT_TEMPLATE_NAME,
+            _dump(templates.default_fields()),
+            stamp,
+            stamp,
+        ),
+    )
 
 
 def _loads(value: str | None, default: Any) -> Any:
@@ -197,7 +248,8 @@ def create_extraction(record: dict[str, Any]) -> dict[str, Any]:
         connection.execute(
             "INSERT INTO extractions (id, document_id, model_requested, model_used, provider, fallback,"
             " fields_json, missing_json, warnings_json, rejected_json, stats_json, rules_json,"
-            " latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, template_id, template_name, template_version, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 extraction_id,
                 record["documentId"],
@@ -212,6 +264,9 @@ def create_extraction(record: dict[str, Any]) -> dict[str, Any]:
                 _dump(record.get("stats") or {}),
                 _dump(record.get("rules") or []),
                 int(record.get("latencyMs") or 0),
+                record.get("templateId"),
+                record.get("templateName"),
+                record.get("templateVersion"),
                 now(),
             ),
         )
@@ -232,6 +287,9 @@ def _extraction(row: sqlite3.Row) -> dict[str, Any]:
         "rejected": _loads(row["rejected_json"], []),
         "stats": _loads(row["stats_json"], {}),
         "rules": _loads(row["rules_json"], []),
+        "templateId": row["template_id"],
+        "templateName": row["template_name"],
+        "templateVersion": row["template_version"],
         "latencyMs": row["latency_ms"],
         "createdAt": row["created_at"],
     }
@@ -367,12 +425,81 @@ def delete_rule(rule_id: str) -> bool:
     return cursor.rowcount > 0
 
 
+def _template(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "version": row["version"],
+        "fields": _loads(row["fields_json"], []),
+        "builtin": bool(row["builtin"]),
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
+def list_templates() -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM templates ORDER BY builtin DESC, created_at ASC"
+        ).fetchall()
+    return [_template(row) for row in rows]
+
+
+def get_template(template_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute(
+            "SELECT * FROM templates WHERE id = ?", (template_id,)
+        ).fetchone()
+    return _template(row) if row else None
+
+
+def default_template() -> dict[str, Any] | None:
+    from . import templates
+
+    return get_template(templates.DEFAULT_TEMPLATE_ID)
+
+
+def create_template(name: str, fields: list[dict[str, Any]]) -> dict[str, Any]:
+    template_id = new_id("tpl")
+    stamp = now()
+    with db() as connection:
+        connection.execute(
+            "INSERT INTO templates (id, name, version, fields_json, builtin, created_at, updated_at)"
+            " VALUES (?, ?, 1, ?, 0, ?, ?)",
+            (template_id, name, _dump(fields), stamp, stamp),
+        )
+    return get_template(template_id) or {}
+
+
+def update_template(template_id: str, name: str, fields: list[dict[str, Any]]) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute(
+            "SELECT version FROM templates WHERE id = ?", (template_id,)
+        ).fetchone()
+        if not row:
+            return None
+        connection.execute(
+            "UPDATE templates SET name = ?, fields_json = ?, version = ?, updated_at = ? WHERE id = ?",
+            (name, _dump(fields), int(row["version"]) + 1, now(), template_id),
+        )
+    return get_template(template_id)
+
+
+def delete_template(template_id: str) -> bool:
+    with db() as connection:
+        cursor = connection.execute(
+            "DELETE FROM templates WHERE id = ? AND builtin = 0", (template_id,)
+        )
+    return cursor.rowcount > 0
+
+
 def _job(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "documentId": row["document_id"],
         "model": row["model"],
         "scope": row["scope"],
+        "templateId": row["template_id"],
         "status": row["status"],
         "error": row["error"],
         "extractionId": row["extraction_id"],
@@ -401,6 +528,7 @@ def document_names(document_ids: list[str]) -> dict[str, str]:
 
 
 def create_jobs(document_ids: list[str], model: str | None, scope: str,
+                template_id: str | None = None,
                 limit: int = MAX_JOBS_PER_BATCH) -> list[dict[str, Any]]:
     if len(document_ids) > limit:
         raise ValueError(f"一次最多入队 {limit} 份文档")
@@ -418,15 +546,16 @@ def create_jobs(document_ids: list[str], model: str | None, scope: str,
                 continue
             job_id = new_id("job")
             connection.execute(
-                "INSERT INTO jobs (id, document_id, model, scope, status, created_at)"
-                " VALUES (?, ?, ?, ?, 'queued', ?)",
-                (job_id, document_id, model, scope or "general", stamp),
+                "INSERT INTO jobs (id, document_id, model, scope, template_id, status, created_at)"
+                " VALUES (?, ?, ?, ?, ?, 'queued', ?)",
+                (job_id, document_id, model, scope or "general", template_id, stamp),
             )
             created.append({
                 "id": job_id,
                 "documentId": document_id,
                 "model": model,
                 "scope": scope or "general",
+                "templateId": template_id,
                 "status": "queued",
                 "error": None,
                 "extractionId": None,
