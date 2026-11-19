@@ -90,6 +90,11 @@ def test_parsers() -> None:
     check("长文本分块", len(chunks) >= 2, str(len(chunks)))
     check("分块保留页码", all(chunk.page_start >= 1 for chunk in chunks))
 
+    for name, pages in (("lease_gf2000_0602.pdf", 3), ("furniture_gf2000_0105.pdf", 2)):
+        real = parse_document(name, (SAMPLES / "real" / name).read_bytes())
+        check(f"真实版式解析 {name}", len(real.pages) == pages and real.chars > 300,
+              f"{len(real.pages)}页/{real.chars}字")
+
 
 def test_tables() -> None:
     from app.parsers import TABLE_START, TABLE_END
