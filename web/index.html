@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261117b" />
+<link rel="stylesheet" href="/styles.css?v=20261119e" />
 </head>
 <body>
 <header class="masthead">
@@ -20,6 +20,10 @@
   </nav>
 
   <div class="masthead-tools">
+    <label class="model-picker">
+      <span>模型</span>
+      <select id="extractModel" aria-label="抽取模型"></select>
+    </label>
     <label class="button primary" for="fileInput">批量上传合同</label>
     <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" multiple hidden />
   </div>
@@ -39,16 +43,20 @@
         <div class="queue-head">
           <span>处理队列</span>
           <span id="queueSummary">空闲</span>
+          <div class="queue-actions">
+            <button class="queue-toggle" id="clearJobs" type="button">清空</button>
+            <button class="queue-toggle" id="queueToggle" type="button" aria-expanded="true" aria-controls="jobList">收起</button>
+          </div>
         </div>
         <div class="queue-progress"><div id="queueBar" class="queue-bar"></div></div>
         <div id="jobList" class="job-list"></div>
       </div>
       <div class="register-foot">
-        <label class="model-line">
-          <span>模型</span>
-          <select id="extractModel"></select>
-        </label>
-        <div class="rule-line">已启用规则 <strong id="ruleCount">—</strong> 条</div>
+        <div class="rule-stat">
+          <span class="rule-stat-label">规则库</span>
+          <span class="rule-stat-value"><strong id="ruleCount">—</strong> 条已启用</span>
+        </div>
+        <button class="foot-button" type="button" data-view="rules">管理</button>
       </div>
     </aside>
 
@@ -89,6 +97,13 @@
           <textarea id="importText" rows="5" placeholder="违约金比例必须照抄原文，不得换算。&#10;&#10;付款节点必须逐条列出比例与触发条件。"></textarea>
           <input id="importSource" class="text" placeholder="来源：URL、文件名或法规名称" />
           <button class="button small" id="importBtn" type="button">拆条导入</button>
+        </section>
+        <section class="aside-block">
+          <h2>文档导入</h2>
+          <p>贴入整段规范文档，自动拆成规则候选，确认后入库（每条保留来源）。</p>
+          <textarea id="docImportText" rows="5" placeholder="粘贴采购/服务规范文档，例如：&#10;违约金比例必须照抄原文，不得换算。&#10;付款节点必须逐条列出比例与触发条件。"></textarea>
+          <input id="docImportSource" class="text" placeholder="来源：法规名称或文档名" />
+          <button class="button small" id="docSplitBtn" type="button">拆成候选</button>
         </section>
         <section class="aside-block">
           <h2>命中测试</h2>
@@ -152,6 +167,40 @@
   </div>
 </div>
 
+<div id="compareModal" class="modal" hidden>
+  <div class="modal-card compare-modal">
+    <div class="modal-head">
+      <h2>对比版本</h2>
+      <button class="icon-btn" id="compareClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="compare-controls">
+        <label>版本 A
+          <select id="compareA"></select>
+        </label>
+        <label>版本 B
+          <select id="compareB"></select>
+        </label>
+        <span id="compareSummary" class="muted"></span>
+      </div>
+      <div id="compareTable" class="compare-table"></div>
+    </div>
+  </div>
+</div>
+
+<div id="textModal" class="modal" hidden>
+  <div class="modal-card text-modal">
+    <div class="modal-head">
+      <h2 id="textModalTitle">原文</h2>
+      <button class="icon-btn" id="textModalClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <div class="text-meta" id="textMeta"></div>
+      <div id="pageText" class="page-text"></div>
+    </div>
+  </div>
+</div>
+
 <div id="historyModal" class="modal" hidden>
   <div class="modal-card">
     <div class="modal-head">
@@ -167,6 +216,22 @@
   </div>
 </div>
 
-<script src="/app.js?v=20261117c"></script>
+<div id="candidateModal" class="modal" hidden>
+  <div class="modal-card wide">
+    <div class="modal-head">
+      <h2 id="candidateTitle">拆条候选</h2>
+      <button class="icon-btn" id="candidateClose" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" id="candidateHint">勾选要入库的规则，内容可直接修改。</p>
+      <div id="candidateList" class="candidate-list"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="button ghost" id="candidateCancel" type="button">取消</button>
+      <button class="button primary" id="candidateConfirm" type="button">确认入库</button>
+    </div>
+  </div>
+</div>
+<script src="/app.js?v=20261119e"></script>
 </body>
 </html>

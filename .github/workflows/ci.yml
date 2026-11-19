@@ -30,6 +30,9 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Syntax check
+        run: python -m compileall -q app
+
       - name: Run tests
         env:
           PYTHONIOENCODING: utf-8
@@ -38,3 +41,6 @@ jobs:
           python tests/test_core.py
           if [ -f tests/test_rules_history.py ]; then python tests/test_rules_history.py; fi
           if [ -f tests/test_pdf_clean.py ]; then python tests/test_pdf_clean.py; fi
+
+      - name: Build image
+        run: docker build -t contract-platform:ci .
