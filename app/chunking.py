@@ -80,13 +80,33 @@ def split_pages(pages: list[Page], chunk_chars: int, overlap: int, max_chunks: i
         buffer, buffered_chars = [], 0
 
     def add_atomic(text: str, page_number: int) -> None:
-        """把一段不可再切分的原子文本（如表格块）作为一个完整 chunk 加入。
+        """把表格块作为原子单元加入，保持「行 = 一条」不被拆散。
 
-        表格块以「行 = 一条」为单位，不能被换行分隔符拆散，故整块成 chunk；
-        若超过 chunk_chars 上限，仍整块保留（表格通常远小于上限），避免截断单行。
+        若表格块本身超过 chunk_chars，则按行边界切分为多个 chunk（每行仍完整保留），
+        避免超大表格超过模型上下文/maxTokens 导致抽取失败。
         """
-        if text.strip():
-            chunks.append(Chunk(len(chunks), page_number, page_number, text.strip()))
+        text = text.strip()
+        if not text:
+            return
+        if len(text) <= chunk_chars:
+            chunks.append(Chunk(len(chunks), page_number, page_number, text))
+            return
+
+        # 超长表格：按行边界切分，保证单行不被拆散
+        lines = text.split("\n")
+        piece: list[str] = []
+        piece_chars = 0
+        for line in lines:
+            line = line.rstrip()
+            if not line:
+                continue
+            if piece and piece_chars + len(line) + 1 > chunk_chars:
+                chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
+                piece, piece_chars = [], 0
+            piece.append(line)
+            piece_chars += len(line) + 1
+        if piece:
+            chunks.append(Chunk(len(chunks), page_number, page_number, "\n".join(piece)))
 
     for page in pages:
         # 按原文顺序拆分普通文本与表格块，表格块作为原子单元处理
