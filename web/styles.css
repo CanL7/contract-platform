@@ -568,7 +568,8 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
   gap: 12px;
   flex-wrap: wrap;
   margin-top: 18px;
-  max-width: 1080px;
+  max-width: 1320px;
+  margin-inline: auto;
   padding: 10px 12px;
   border: 1px solid var(--rule);
   background: var(--paper);
