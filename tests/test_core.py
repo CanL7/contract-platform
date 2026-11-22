@@ -167,6 +167,20 @@ def test_evidence_and_merge() -> None:
     })
     check("付款合计校验", any("不一致" in warning for warning in warnings), str(warnings))
 
+    duplicate = merge([
+        {"key": "contract_title", "value": "房屋租赁合同", "quote": "房屋租赁合同", "page": 1, "verified": True},
+        {"key": "subject", "value": "房屋租赁", "quote": "房屋租赁合同", "page": 1, "verified": True},
+    ])
+    check("标的照抄标题被丢弃", "subject" not in duplicate[0]
+          and any(item.get("key") == "subject" for item in duplicate[1]))
+
+    distinct = merge([
+        {"key": "contract_title", "value": "房屋租赁合同", "quote": "房屋租赁合同", "page": 1, "verified": True},
+        {"key": "subject", "value": "大学城景苑路18号A栋1203室", "quote": "出租房屋坐落于大学城景苑路18号A栋1203室",
+         "page": 1, "verified": True},
+    ])
+    check("标的与标题不同时保留", "subject" in distinct[0])
+
 
 def _utf16_slice(text: str, start: int, end: int) -> str:
     """按 UTF-16 码元偏移切片，校验后端偏移与前端 String.slice 对齐。"""

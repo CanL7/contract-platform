@@ -1,13 +1,13 @@
 {
   "meta": {
-    "generated_at": "2026-11-19 17:43:11",
+    "generated_at": "2026-11-22 15:45:44",
     "model": "deepseek-flash"
   },
   "summary": {
     "field_accuracy": 1.0,
     "cases": 7,
     "scored": 6,
-    "avg_elapsed": 20.89
+    "avg_elapsed": 15.19
   },
   "cases": [
     {
@@ -16,7 +16,7 @@
       "kind": "pdf",
       "status": "ok",
       "error": "",
-      "elapsed": 17.67,
+      "elapsed": 10.35,
       "labeled": 12,
       "matched": 12,
       "accuracy": 1.0,
@@ -33,7 +33,7 @@
       "kind": "pdf-table",
       "status": "ok",
       "error": "",
-      "elapsed": 9.83,
+      "elapsed": 6.69,
       "labeled": 9,
       "matched": 9,
       "accuracy": 1.0,
@@ -50,7 +50,7 @@
       "kind": "docx",
       "status": "ok",
       "error": "",
-      "elapsed": 9.82,
+      "elapsed": 25.4,
       "labeled": 6,
       "matched": 6,
       "accuracy": 1.0,
@@ -67,7 +67,7 @@
       "kind": "txt",
       "status": "ok",
       "error": "",
-      "elapsed": 38.02,
+      "elapsed": 25.9,
       "labeled": 12,
       "matched": 12,
       "accuracy": 1.0,
@@ -84,15 +84,15 @@
       "kind": "docx-filled",
       "status": "ok",
       "error": "",
-      "elapsed": 19.2,
+      "elapsed": 8.99,
       "labeled": 12,
       "matched": 12,
       "accuracy": 1.0,
       "missing": [],
       "mismatches": [],
-      "hits": 13,
-      "verified": 13,
-      "located": 13,
+      "hits": 15,
+      "verified": 15,
+      "located": 15,
       "chunks": 1
     },
     {
@@ -101,15 +101,15 @@
       "kind": "docx-filled",
       "status": "ok",
       "error": "",
-      "elapsed": 30.81,
+      "elapsed": 13.81,
       "labeled": 12,
       "matched": 12,
       "accuracy": 1.0,
       "missing": [],
       "mismatches": [],
-      "hits": 17,
-      "verified": 17,
-      "located": 17,
+      "hits": 16,
+      "verified": 16,
+      "located": 16,
       "chunks": 3
     },
     {
@@ -118,7 +118,7 @@
       "kind": "pdf-scan",
       "status": "skipped",
       "error": "scanned_pdf_unsupported: PDF 中没有可提取的文字，可能是扫描件。当前版本尚未接入 OCR，请提供电子版或先做文字识别。",
-      "elapsed": 0.38,
+      "elapsed": 0.05,
       "labeled": 0,
       "matched": 0,
       "accuracy": 0.0,
