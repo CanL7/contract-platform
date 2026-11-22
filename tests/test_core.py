@@ -103,6 +103,8 @@ def test_parsers() -> None:
     lease_text = "".join(page.text for page in parse_document(
         "lease_filled.pdf", (SAMPLES / "real" / "lease_filled.pdf").read_bytes()).pages)
     check("填充合同可读", "张伟" in lease_text and "54,000.00" in lease_text)
+    compact = "".join(lease_text.split())
+    check("叠印文字按坐标排序", "坐落在大学城景苑路18号" in compact, compact[:80])
 
 
 def test_tables() -> None:
