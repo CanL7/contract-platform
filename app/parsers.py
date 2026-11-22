@@ -85,6 +85,86 @@ def _clean(text: str) -> str:
 
 # ====================== PDF 文本清洗核心函数（可单独测试） ======================
 
+def _ordered_text(page: pymupdf.Page) -> str:
+    """按视觉顺序重排文字：行按 y 排序，行内按 x 排序。
+
+    表单、叠印文字等 PDF 的内容流顺序常与视觉顺序不一致，直接 get_text 会串行；
+    统一按坐标重排，保证句子连读正确。
+    """
+    items: list[tuple[float, float, float, float, str]] = []
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                text = span.get("text", "")
+                if text.strip():
+                    x0, _, x1, _ = span["bbox"]
+                    items.append((span["origin"][1], x0, x1, span["size"], text))
+    if not items:
+        return page.get_text("text")
+
+    items.sort(key=lambda item: (round(item[0], 1), item[1]))
+    lines: list[tuple[float, float, str]] = []
+    current_y = None
+    current_size = 0.0
+    buffer: list[tuple[float, float, str]] = []
+    for y, x0, x1, size, text in items:
+        if current_y is None or abs(y - current_y) <= 2.5:
+            buffer.append((x0, x1, text))
+            if current_y is None:
+                current_y = y
+                current_size = size
+        else:
+            lines.append((current_y, current_size, _merge_line_spans(buffer)))
+            buffer = [(x0, x1, text)]
+            current_y = y
+            current_size = size
+    if buffer:
+        lines.append((current_y or 0.0, current_size, _merge_line_spans(buffer)))
+
+    # 行距明显大于字号时插入空行，保留原来的段落边界
+    output: list[str] = []
+    for index, (y, size, text) in enumerate(lines):
+        output.append(text)
+        if index + 1 < len(lines):
+            next_y, next_size, _ = lines[index + 1]
+            if next_y - y > max(size, next_size) * 1.6:
+                output.append("")
+    return "\n".join(output)
+
+
+def _merge_line_spans(spans: list[tuple[float, float, str]]) -> str:
+    """同一行内的多个文本片段按 x 合并；落在长片段内部的短片段按位置插入。"""
+    spans = [item for item in spans if item[2]]
+    if not spans:
+        return ""
+    base = max(spans, key=lambda item: item[1] - item[0])
+    base_x0, base_x1, base_text = base
+    width = base_x1 - base_x0
+    left: list[str] = []
+    right: list[str] = []
+    inserts: list[tuple[float, str]] = []
+    for x0, x1, text in spans:
+        if (x0, x1, text) == (base_x0, base_x1, base_text):
+            continue
+        if x1 <= base_x0:
+            left.append((x0, text))
+        elif x0 >= base_x1:
+            right.append((x0, text))
+        else:
+            inserts.append((x0, text))
+
+    merged = base_text
+    for x0, text in sorted(inserts, key=lambda item: item[0], reverse=True):
+        fraction = (x0 - base_x0) / width if width > 0 else 1.0
+        index = max(0, min(len(merged), int(round(fraction * len(base_text)))))
+        merged = merged[:index] + text + merged[index:]
+    left_text = "".join(text for _, text in sorted(left))
+    right_text = "".join(text for _, text in sorted(right))
+    return left_text + merged + right_text
+
+
 def _reorder_multi_column(page: pymupdf.Page) -> str:
     """
     通过文本块x坐标聚类识别分栏，按阅读顺序拼接
@@ -100,8 +180,7 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
         x0_list = sorted([b[0] for b in text_blocks])
         if len(x0_list) < 4:
             # 文本块太少，直接按y排序返回
-            text_blocks.sort(key=lambda b: b[1])
-            return "\n".join([b[4].strip() for b in text_blocks])
+            return _ordered_text(page)
 
         # 计算相邻x坐标的差值，找最大的间隙作为分栏分界
         max_gap = 0
@@ -136,8 +215,7 @@ def _reorder_multi_column(page: pymupdf.Page) -> str:
             return f"{left_text}\n\n{right_text}"
         else:
             # 判定为单栏，按y排序
-            text_blocks.sort(key=lambda b: b[1])
-            return "\n".join([b[4].strip() for b in text_blocks])
+            return _ordered_text(page)
     except Exception as e:
         logger.warning("双栏重排失败，回退为原始文本: %s", e)
         return page.get_text("text")
