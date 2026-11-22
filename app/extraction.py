@@ -291,8 +291,32 @@ def merge(
             "verified": True,
             "candidates": len(items),
         }
+
+    _drop_subject_equal_to_title(result, rejected)
     missing = [item["key"] for item in fields if item["key"] not in result]
     return result, rejected, missing
+
+
+def _drop_subject_equal_to_title(result: dict[str, Any], rejected: list[dict[str, Any]]) -> None:
+    """标的与内容只是照抄合同名称时不算有效抽取。"""
+    subject = result.get("subject")
+    title = result.get("contract_title")
+    if not subject or not title:
+        return
+    subject_text = normalize(subject.get("value", ""))
+    title_text = normalize(title.get("value", ""))
+    if not subject_text or not title_text:
+        return
+    if subject_text == title_text or subject_text in title_text:
+        rejected.append({
+            "key": "subject",
+            "value": subject.get("value", ""),
+            "quote": subject.get("quote", ""),
+            "page": subject.get("page"),
+            "verified": False,
+            "reason": "与合同名称重复，未采信",
+        })
+        result.pop("subject", None)
 
 
 def money_values(text: str) -> list[float]:
