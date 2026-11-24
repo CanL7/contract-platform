@@ -410,7 +410,7 @@ def test_jobs() -> None:
 
 def test_deploy_files() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
-    check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 基础镜像", "python:3.12" in dockerfile)
     check("Dockerfile 非 root 用户", "USER appuser" in dockerfile and "useradd" in dockerfile)
     check("Dockerfile 动态健康检查",
           "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
