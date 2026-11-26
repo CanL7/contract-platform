@@ -74,12 +74,6 @@ def test_parsers() -> None:
     check("PDF 解析", pdf.kind == "pdf" and len(pdf.pages) >= 2, str(len(pdf.pages)))
 
     try:
-        parse_document("scanned_like.pdf", (SAMPLES / "scanned_like.pdf").read_bytes())
-        check("扫描件报错", False, "未抛出异常")
-    except PlatformError as exc:
-        check("扫描件报错", exc.code == "scanned_pdf_unsupported", exc.code)
-
-    try:
         parse_document("x.png", b"\x89PNG\r\n")
         check("非法类型报错", False, "未抛出异常")
     except PlatformError as exc:
@@ -140,6 +134,13 @@ def test_tables() -> None:
     if pdf_table_chunks:
         check("PDF 表格行不拆散", "第三期 | 2029-04-10" in pdf_table_chunks[0].text,
               pdf_table_chunks[0].text[:120])
+
+
+def test_ocr() -> None:
+    scanned = parse_document("scanned_like.pdf", (SAMPLES / "scanned_like.pdf").read_bytes())
+    check("扫描件 kind 标记", scanned.kind == "pdf-ocr", scanned.kind)
+    check("扫描件识别出字段", "深圳市华信科技有限公司" in scanned.pages[0].text
+          and "186,000.00" in scanned.pages[0].text, scanned.pages[0].text[:120])
 
 
 def test_evidence_and_merge() -> None:
@@ -409,7 +410,7 @@ def test_jobs() -> None:
 
 def test_deploy_files() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
-    check("Dockerfile 基础镜像", "python:3.14" in dockerfile)
+    check("Dockerfile 基础镜像", "python:3.12" in dockerfile)
     check("Dockerfile 非 root 用户", "USER appuser" in dockerfile and "useradd" in dockerfile)
     check("Dockerfile 动态健康检查",
           "os.environ.get('PORT'" in dockerfile and "/api/health" in dockerfile)
@@ -500,6 +501,7 @@ def main() -> int:
         test_rules()
         test_parsers()
         test_tables()
+        test_ocr()
         test_evidence_and_merge()
         test_templates()
         test_locate_quote()

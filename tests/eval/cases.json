@@ -110,10 +110,13 @@
     {
       "id": "scanned-pdf",
       "file": "samples/scanned_like.pdf",
-      "kind": "pdf-scan",
-      "note": "扫描件，当前版本应给出 422 scanned_pdf_unsupported，等 issue #13 接入 OCR",
-      "expect_parse_error": true,
-      "fields": {}
+      "kind": "pdf-ocr",
+      "note": "扫描件，issue #13 接入 OCR 后应能识别出字段",
+      "expect_parse_error": false,
+      "fields": {
+        "lessor": ["深圳市华信科技有限公司"],
+        "amount": ["186,000.00"]
+      }
     }
   ]
 }

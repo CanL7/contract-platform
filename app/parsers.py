@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import re
+import time
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,21 @@ from .errors import PlatformError
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_PAGES = 300
+
+# ====================== OCR（扫描件识别）相关常量 ======================
+# 扫描件（图片型 PDF）无文字层时的 OCR 兜底。RapidOCR 首次加载模型较慢，用懒加载
+# 单例缓存，避免每次解析都重建引擎、重复读模型。
+_OCR_ENGINE = None
+_OCR_IMPORT_ERROR: str | None = None
+
+# 扫描件 OCR 的页数上限：超过则不整体 OCR，避免超大扫描件拖垮服务。
+MAX_OCR_PAGES = 50
+# 单页 OCR 渲染分辨率（dpi），过低识别不准、过高耗时翻倍。
+OCR_DPI = 200
+# 低置信度阈值：识别分数低于该值的文本行会被汇总提示，提醒用户核对原文。
+OCR_LOW_CONFIDENCE = 0.5
+# 单文档 OCR 总耗时上限（秒），超过则中断，剩余页面保留已识别部分并提示。
+OCR_TIMEOUT_SECONDS = 120.0
 
 # ====================== 模块级常量（全局仅编译一次） ======================
 # 页码正则：仅匹配明确的页码格式，不匹配纯数字避免误删正文
@@ -453,7 +469,116 @@ def _merge_pdf_text_and_tables(
     if not blocks:
         return page_text
     return f"{page_text}\n\n" + "\n\n".join(blocks)
-def _parse_pdf(data: bytes) -> tuple[list[Page], list[str]]:
+def _get_ocr_engine():
+    """懒加载并缓存 RapidOCR 引擎；依赖缺失时返回 None 并记录原因。"""
+    global _OCR_ENGINE, _OCR_IMPORT_ERROR
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_IMPORT_ERROR is not None:
+        return None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    except Exception as exc:  # noqa: BLE001 - 记录后可降级为明确报错
+        _OCR_IMPORT_ERROR = str(exc)
+        logger.warning("RapidOCR 初始化失败：%s", exc)
+        return None
+    return _OCR_ENGINE
+
+
+def _page_to_image(page) -> "numpy.ndarray":
+    """把 PDF 单页渲染成 numpy 图片，供 RapidOCR 识别。"""
+    import numpy as np
+
+    pix = page.get_pixmap(dpi=OCR_DPI)
+    return np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+        pix.height, pix.width, pix.n
+    )
+
+
+def _ocr_page(engine, page, page_number: int) -> tuple[str, list[str]]:
+    """对单页执行 OCR，返回 (文本, 低置信度提示列表)。
+
+    RapidOCR 返回 [box, text, score] 列表；按识别结果的行顺序拼接，
+    低置信度（score < 阈值）的行单独汇总提示。
+    """
+    import numpy as np
+
+    img = _page_to_image(page)
+    try:
+        result, _ = engine(img)
+    except Exception as exc:  # noqa: BLE001 - 单页失败不影响其他页
+        logger.warning("第 %d 页 OCR 失败：%s", page_number, exc)
+        return "", []
+
+    if not result:
+        return "", []
+
+    lines: list[str] = []
+    low_conf: list[str] = []
+    for item in result:
+        try:
+            text = str(item[1]).strip()
+            score = float(item[2])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if not text:
+            continue
+        lines.append(text)
+        if score < OCR_LOW_CONFIDENCE:
+            low_conf.append(text)
+    if low_conf:
+        return "\n".join(lines), [f"第 {page_number} 页存在低置信度识别文本：{'；'.join(low_conf[:3])}"]
+    return "\n".join(lines), []
+
+
+def _parse_pdf_ocr(document, ocr_pages: int) -> tuple[list[Page], list[str], bool]:
+    """对扫描件逐页 OCR，返回 (pages, warnings, 是否识别出有效文本)。
+
+    页数超过上限时直接报错；总耗时超限时中断并保留已识别部分。
+    """
+    engine = _get_ocr_engine()
+    if engine is None:
+        raise PlatformError(
+            422, "ocr_unavailable",
+            "扫描件需要 OCR，但 OCR 组件不可用。请确认已安装 rapidocr-onnxruntime 依赖。",
+        )
+
+    if ocr_pages > MAX_OCR_PAGES:
+        raise PlatformError(
+            413, "scanned_pdf_too_long",
+            f"扫描件共 {ocr_pages} 页，超过 {MAX_OCR_PAGES} 页 OCR 上限",
+        )
+
+    started = time.monotonic()
+    pages: list[Page] = []
+    warnings: list[str] = []
+    timed_out = False
+    for index in range(ocr_pages):
+        if time.monotonic() - started > OCR_TIMEOUT_SECONDS:
+            timed_out = True
+            break
+        text, low_conf = _ocr_page(engine, document[index], index + 1)
+        warnings.extend(low_conf)
+        if text.strip():
+            pages.append(Page(index + 1, _clean(text)))
+
+    if timed_out:
+        warnings.append(f"扫描件 OCR 超过 {int(OCR_TIMEOUT_SECONDS)} 秒，已截断至前 {len(pages)} 页")
+
+    total = sum(len(page.text) for page in pages)
+    if total < 10:
+        raise PlatformError(
+            422, "scanned_pdf_unsupported",
+            "扫描件 OCR 未能识别出有效文字，请核对文件是否清晰或换用电子版。",
+        )
+
+    recognized = len(pages) > 0
+    return pages, warnings, recognized
+
+
+def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool]:
     try:
         document = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -484,15 +609,14 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str]]:
         pages = [page for page in pages if page.text]
 
         total = sum(len(page.text) for page in pages)
+        # 扫描件判定：文字层几乎为空（图片型 PDF），转入 OCR 逐页识别
         if total < 50:
-            raise PlatformError(
-                422, "scanned_pdf_unsupported",
-                "PDF 中没有可提取的文字，可能是扫描件。当前版本尚未接入 OCR，请提供电子版或先做文字识别。",
-            )
+            ocr_pages, ocr_warnings, _ = _parse_pdf_ocr(document, document.page_count)
+            return ocr_pages, ocr_warnings, True
         warnings = list(degraded_warnings)
         if total / max(len(pages), 1) < 30:
             warnings.append("文本密度偏低，部分页面可能是图片，建议核对原文")
-        return pages, warnings
+        return pages, warnings, False
     finally:
         document.close()
 
@@ -560,8 +684,8 @@ def parse_document(filename: str, data: bytes) -> ParsedDocument:
         suffix = ".pdf"
 
     if suffix == ".pdf":
-        pages, warnings = _parse_pdf(data)
-        kind = "pdf"
+        pages, warnings, used_ocr = _parse_pdf(data)
+        kind = "pdf-ocr" if used_ocr else "pdf"
     elif suffix == ".docx":
         pages, warnings = _parse_docx(data)
         kind = "docx"
