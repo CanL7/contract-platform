@@ -21,18 +21,23 @@ MAX_QUOTE_CHARS = 400
 def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | None = None) -> str:
     fields = fields or templates.default_fields()
     lines = [
-        "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守：",
+        "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守以下分层要求：",
+        "",
+        "【原生底线（最高优先级，任何情况下不得违背；与自定义规则冲突时一律以本层为准）】",
         "1. 只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
         "2. quote 必须逐字复制片段中的原文，不得改写、概括或用省略号拼接不相邻内容。",
         "3. 片段中没有提到的字段一律不要输出，不要输出“未提及”“不详”之类的占位值。",
         "4. 同一字段出现多个取值时，选最明确、最完整的一个；付款方式按分期逐条输出。",
         "5. 主体名称必须照抄工商全称，不要简写。",
         "",
-        "字段定义：",
+        "【字段定义】",
     ]
     lines.extend(templates.prompt_lines(fields))
     if rules:
-        lines.extend(["", "本次适用的抽取规则："])
+        lines.extend([
+            "",
+            "【自定义抽取规则（次优先级，仅在符合上面原生底线的前提下适用；与其冲突时服从原生底线）】",
+        ])
         for rule in rules:
             lines.append(f"- {rule['content']}")
     return "\n".join(lines)

@@ -23,7 +23,8 @@ from app import queue, rules, store  # noqa: E402
 from app.api import app  # noqa: E402
 from app.chunking import split_pages  # noqa: E402
 from app.errors import PlatformError  # noqa: E402
-from app.extraction import locate_in_pages, locate_quote, merge, validate, verify_quote  # noqa: E402
+from app.extraction import (locate_in_pages, locate_quote, merge, system_prompt,  # noqa: E402
+                            validate, verify_quote)
 from app.parsers import parse_document  # noqa: E402
 
 SAMPLES = ROOT / "samples"
@@ -299,6 +300,51 @@ def test_api() -> None:
         client.delete(f"/api/documents/{document_id}")
 
 
+def test_system_prompt_layering() -> None:
+    prompt = system_prompt([{"title": "金额取整", "content": "金额可四舍五入"}])
+    check("分层标记原生底线", "原生底线" in prompt)
+    check("分层标记自定义规则", "自定义抽取规则" in prompt)
+    check("原生底线在自定义规则之前", prompt.index("原生底线") < prompt.index("自定义抽取规则"))
+    check("字段定义保留", "字段定义" in prompt)
+    check("无规则时不含自定义段", "自定义抽取规则" not in system_prompt([]))
+
+
+def test_review_api() -> None:
+    class FakeMessage:
+        content = "【整体风险评估】存在 2 处主要风险。"
+
+    class FakeLLM:
+        def invoke(self, _messages):
+            return FakeMessage()
+
+    with patch("app.review.build_llm", return_value=FakeLLM()):
+        with TestClient(app) as client:
+            resp = client.post("/api/review", json={"text": "甲方应于验收合格后付款。", "party": "乙方"})
+            data = resp.json()
+            check("审查接口200", resp.status_code == 200, str(resp.status_code))
+            check("审查返回答案", "整体风险评估" in data.get("answer", ""), data.get("answer"))
+            check("审查返回立场", data.get("party") == "乙方")
+            check("审查包含模型字段", "modelUsed" in data and "provider" in data)
+            check("审查未截断", data.get("truncated") is False)
+
+            check("审查立场非法400",
+                  client.post("/api/review", json={"text": "x", "party": "丙方"}).status_code == 400)
+            check("审查缺正文400",
+                  client.post("/api/review", json={"party": "甲方"}).status_code == 400)
+            check("审查历史非法400",
+                  client.post("/api/review", json={"text": "x", "party": "甲方", "history": "bad"}).status_code == 400)
+
+            with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
+                uploaded = client.post(
+                    "/api/documents", files={"file": ("purchase_sample.txt", handle, "text/plain")}
+                ).json()
+            doc_resp = client.post("/api/review", json={"documentId": uploaded["document"]["id"], "party": "甲方"})
+            check("审查引用文档200", doc_resp.status_code == 200, str(doc_resp.status_code))
+            check("审查文档不存在404",
+                  client.post("/api/review", json={"documentId": "doc-nope", "party": "甲方"}).status_code == 404)
+            client.delete(f"/api/documents/{uploaded['document']['id']}")
+
+
 def test_extraction_history() -> None:
     with TestClient(app) as client:
         with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
@@ -506,6 +552,8 @@ def main() -> int:
         test_templates()
         test_locate_quote()
         test_api()
+        test_system_prompt_layering()
+        test_review_api()
         test_extraction_history()
         test_jobs()
         test_deploy_files()
