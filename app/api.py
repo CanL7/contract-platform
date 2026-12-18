@@ -19,6 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 
 from . import queue
+from . import review
 from . import rule_history
 from . import rules as rule_engine
 from . import store
@@ -410,6 +411,48 @@ def _extraction_fields(extraction: dict[str, Any]) -> list[dict[str, Any]]:
             for index, (key, value) in enumerate(existing.items())
         ]
     return templates.default_fields()
+
+
+def _review_contract_text(body: dict[str, Any]) -> str:
+    """从请求解析待审合同正文：优先 documentId（后端解析并缓存原文），否则用 text。"""
+    document_id = str(body.get("documentId") or "").strip()
+    if document_id:
+        document = store.get_document(document_id)
+        if not document:
+            raise PlatformError(404, "document_not_found", "文档不存在")
+        text = "\n\n".join(page.text for page in _cached_pages(document_id, document)).strip()
+        if not text:
+            raise PlatformError(422, "empty_document", "文档没有可审查的正文")
+        return text
+    text = str(body.get("text") or "").strip()
+    if not text:
+        raise PlatformError(400, "invalid_text", "需要提供 documentId 或 text 作为待审合同")
+    return text
+
+
+@app.post("/api/review")
+async def run_review(request: Request):
+    body = await read_json(request)
+    party = str(body.get("party") or "").strip()
+    if party not in review.PARTIES:
+        raise PlatformError(400, "invalid_party", "立场只能是 " + " 或 ".join(review.PARTIES))
+    question = str(body.get("question") or "").strip() or None
+    history = body.get("history")
+    if history is None:
+        history = []
+    if not isinstance(history, list):
+        raise PlatformError(400, "invalid_history", "history 必须是数组")
+    if any(not isinstance(item, dict) or str(item.get("role") or "").lower() not in ("user", "assistant")
+           for item in history):
+        raise PlatformError(400, "invalid_history", "history 每项必须是 {role: user|assistant, content}")
+
+    def _run() -> dict[str, Any]:
+        return review.review_contract(
+            _review_contract_text(body), party, question, history, body.get("model"),
+        )
+
+    # 文档解析（_cached_pages）与模型调用均为阻塞式同步 IO，放线程池避免卡住事件循环
+    return await run_in_threadpool(_run)
 
 
 def _export_rows(document: dict[str, Any], extraction: dict[str, Any]) -> list[list[Any]]:
