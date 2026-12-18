@@ -113,7 +113,6 @@ def extract_document(
         "stats": {
             "chunks": len(chunks),
             "hits": len(hits),
-            "verified": sum(1 for hit in hits if hit["verified"]),
             "failedChunks": len(failures),
         },
         "rules": [{"id": rule["id"], "title": rule["title"]} for rule in list(rule_index.values())[:20]],

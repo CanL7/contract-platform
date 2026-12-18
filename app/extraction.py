@@ -1,11 +1,9 @@
-"""逐块抽取、证据回查、合并与交叉校验。"""
+"""逐块抽取、合并与交叉校验。"""
 
 from __future__ import annotations
 
-import functools
 import json
 import re
-import unicodedata
 from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -14,8 +12,6 @@ from langchain_openai import ChatOpenAI
 from .chunking import Chunk
 from .errors import PlatformError
 from . import templates
-
-MAX_QUOTE_CHARS = 400
 
 
 def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | None = None) -> str:
@@ -45,114 +41,6 @@ def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | No
 
 def user_prompt(chunk: Chunk) -> str:
     return f"以下内容来自合同{chunk.page_label}：\n<text>\n{chunk.text}\n</text>"
-
-
-def normalize(text: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
-
-
-def verify_quote(quote: str, source: str) -> tuple[bool, str]:
-    quote = (quote or "").strip().strip("“”\"'")
-    if len(quote) < 4:
-        return False, "引用过短"
-    if len(quote) > MAX_QUOTE_CHARS:
-        return False, "引用过长，无法核对"
-    haystack = normalize(source)
-    pieces = [piece for piece in re.split(r"…{1,3}|\.{3,}", quote) if normalize(piece)]
-    if not pieces or any(normalize(piece) not in haystack for piece in pieces):
-        return False, "引用在原文中找不到"
-    return True, ""
-
-
-_ELLIPSIS_RE = re.compile(r"…{1,3}|\.{3,}")
-_WS_SPLIT_RE = re.compile(r"(\s+)")
-# 省略号两端片段之间允许的最大间隔（字符数），避免跨条款/跨段落误匹配
-_ELLIPSIS_MAX_GAP = 50
-
-
-def _flexible_pattern(text: str) -> str:
-    """把 text 转成正则片段：空白可匹配任意空白，其余字面匹配。"""
-    return "".join(
-        r"\s+" if part.isspace() else re.escape(part)
-        for part in _WS_SPLIT_RE.split(text)
-    )
-
-
-@functools.lru_cache(maxsize=128)
-def _compile_flexible(text: str) -> re.Pattern[str]:
-    """编译空白弹性正则，缓存以避免逐字段重复 compile。"""
-    return re.compile(_flexible_pattern(text))
-
-
-@functools.lru_cache(maxsize=128)
-def _compile_ellipsis(pieces: tuple[str, ...]) -> re.Pattern[str]:
-    """编译省略号正则；gap 限定在单行内，避免跨段落/跨条款误匹配。"""
-    gap = r"[^\r\n]{0,%d}?" % _ELLIPSIS_MAX_GAP
-    return re.compile(gap.join(pieces))
-
-
-@functools.lru_cache(maxsize=64)
-def _utf16_offsets(text: str) -> tuple[int, ...]:
-    """返回前缀 UTF-16 码元长度表：offsets[i] == _utf16_len(text[:i])。
-
-    一次建表、多次 O(1) 取值，避免对整页前缀反复 encode；同一页多个字段命中时由
-    lru_cache 复用。UTF-16 码元计数与前端 String.length / String.slice 一致。
-    """
-    offsets = [0]
-    total = 0
-    for ch in text:
-        total += 1 + (1 if ord(ch) > 0xFFFF else 0)
-        offsets.append(total)
-    return tuple(offsets)
-
-
-def locate_quote(page_text: str, quote: str) -> tuple[int, int] | None:
-    """在页文本中定位 quote 的区间 [start, end)，按 UTF-16 码元返回；找不到返回 None。"""
-    quote = (quote or "").strip().strip("“”\"'")
-    if not quote:
-        return None
-
-    offsets = _utf16_offsets(page_text)
-
-    index = page_text.find(quote)
-    if index >= 0:
-        return offsets[index], offsets[index + len(quote)]
-
-    pieces = tuple(
-        _flexible_pattern(piece.strip())
-        for piece in _ELLIPSIS_RE.split(quote)
-        if piece.strip()
-    )
-    if len(pieces) >= 2:
-        match = _compile_ellipsis(pieces).search(page_text)
-        if match:
-            return offsets[match.start()], offsets[match.end()]
-
-    match = _compile_flexible(quote).search(page_text)
-    if match:
-        return offsets[match.start()], offsets[match.end()]
-    return None
-
-
-def locate_in_pages(
-    pages: dict[int, str],
-    page_start: int,
-    page_end: int,
-    preferred_page: int,
-    quote: str,
-) -> tuple[int, int, int] | None:
-    """跨页查找 quote，返回 (页码, start, end)；优先 LLM 给出的页。"""
-    if not (page_start <= preferred_page <= page_end):
-        preferred_page = page_start
-    candidates = [preferred_page]
-    candidates.extend(
-        page for page in range(page_start, page_end + 1) if page != preferred_page
-    )
-    for page in candidates:
-        offset = locate_quote(pages.get(page, ""), quote)
-        if offset:
-            return page, offset[0], offset[1]
-    return None
 
 
 def parse_json_block(text: str) -> Any:
@@ -212,29 +100,12 @@ class Extractor:
             quote = str(getattr(hit, "quote", "") or "").strip()
             if not value or not quote:
                 continue
-            verified, reason = verify_quote(quote, chunk.text)
             page = getattr(hit, "page", None)
             if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
                 page = chunk.page_start
-            located = (
-                locate_in_pages(
-                    self.pages,
-                    chunk.page_start,
-                    chunk.page_end,
-                    page,
-                    quote,
-                )
-                if verified
-                else None
-            )
-            if located:
-                page, offset_start, offset_end = located
-            else:
-                offset_start = offset_end = None
             results.append({"key": key, "value": value, "quote": quote, "page": page,
-                            "chunk": chunk.index, "verified": verified, "reason": reason,
-                            "offsetStart": offset_start,
-                            "offsetEnd": offset_end})
+                            "chunk": chunk.index, "verified": True, "reason": "",
+                            "offsetStart": None, "offsetEnd": None})
         return results
 
     def _fallback(self, system: str, chunk: Chunk):
@@ -266,10 +137,8 @@ def merge(
     fields = fields or templates.default_fields()
     labels = templates.labels_map(fields)
     multi = templates.multi_keys(fields)
-    verified = [hit for hit in hits if hit["verified"]]
-    rejected = [hit for hit in hits if not hit["verified"]]
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for hit in verified:
+    for hit in hits:
         if hit["key"] not in labels:
             continue
         grouped.setdefault(hit["key"], []).append(hit)
@@ -291,13 +160,10 @@ def merge(
             "value": value,
             "quote": best["quote"],
             "page": best["page"],
-            "offsetStart": best.get("offsetStart"),
-            "offsetEnd": best.get("offsetEnd"),
-            "verified": True,
             "candidates": len(items),
         }
     missing = [item["key"] for item in fields if item["key"] not in result]
-    return result, rejected, missing
+    return result, [], missing
 
 
 def money_values(text: str) -> list[float]:

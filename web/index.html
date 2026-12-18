@@ -212,15 +212,30 @@
   </div>
 </div>
 
-<div id="textModal" class="modal" hidden>
-  <div class="modal-card text-modal">
+<div id="reviewModal" class="modal" hidden>
+  <div class="modal-card review-modal">
     <div class="modal-head">
-      <h2 id="textModalTitle">原文</h2>
-      <button class="icon-btn" id="textModalClose" type="button" aria-label="关闭">×</button>
+      <h2>合同风险审查</h2>
+      <button class="icon-btn" id="reviewClose" type="button" aria-label="关闭">×</button>
     </div>
     <div class="modal-body">
-      <div class="text-meta" id="textMeta"></div>
-      <div id="pageText" class="page-text"></div>
+      <div class="review-setup">
+        <label class="review-party">审查立场
+          <select id="reviewParty">
+            <option value="甲方">甲方</option>
+            <option value="乙方">乙方</option>
+          </select>
+        </label>
+        <span class="hint" id="reviewDocHint">将对当前卷宗文档进行审查</span>
+      </div>
+      <div id="reviewThread" class="review-thread">
+        <div class="review-empty">先确认立场，然后提问；缺省问题将进行整体风险审查。</div>
+      </div>
+      <div class="review-input-row">
+        <input id="reviewQuestion" class="text" placeholder="例如：帮我审查付款和验收条款的风险" />
+        <button class="button primary" id="reviewSend" type="button">发送</button>
+      </div>
+      <div id="reviewNotice" class="notice" hidden></div>
     </div>
   </div>
 </div>
