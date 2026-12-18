@@ -15,6 +15,8 @@ RUN apt-get update \
 COPY app/ ./app/
 COPY web/ ./web/
 COPY config.json ./
+COPY knowledge_base/ ./knowledge_base/
+
 
 RUN useradd --create-home --uid 1000 appuser \
     && mkdir -p /app/data \
