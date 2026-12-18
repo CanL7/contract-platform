@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 
+from . import knowledge_base
 from . import queue
 from . import review
 from . import rule_history
@@ -112,6 +113,14 @@ async def delete_template(template_id: str):
     return {"ok": True}
 
 
+def _kb_stats() -> dict[str, Any] | None:
+    """本地知识库只读统计；目录缺失或索引异常时返回 None，绝不让健康检查失败。"""
+    try:
+        return knowledge_base.stats()
+    except Exception:  # noqa: BLE001 - 知识库异常不得拖垮健康检查
+        return None
+
+
 @app.get("/api/health")
 async def health():
     return {
@@ -123,6 +132,8 @@ async def health():
         "fields": [{"key": key, "label": label, "hint": FIELD_HINTS[key]} for key, label in FIELD_LABELS.items()],
         "queueConcurrency": queue.concurrency(),
         "queuePollSeconds": CONFIG.get("queuePollSeconds", 1),
+        # 只读统计，放线程池：首次调用要建 BM25 索引，不能卡住事件循环
+        "kbStats": await run_in_threadpool(_kb_stats),
     }
 
 

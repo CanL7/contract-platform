@@ -21,11 +21,21 @@ const state = {
   editingTemplate: null,
   candidates: [],
   reviewThread: [],
-  reviewBusy: false
+  reviewBusy: false,
+  reviewDocId: null,
+  reviewParty: '甲方',
+  reviewDraft: '',
+  detailTab: 'extract',
+  reviewExpandedId: null
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
 const STATUS_LABEL = { active: '已启用', draft: '草稿', disabled: '已停用' };
+const KB_KINDS = [
+  { key: 'core', label: '核心法条', note: '审查底线，权重最高' },
+  { key: 'template', label: '官方示范库', note: '示范基准，按业务分类加权' },
+  { key: 'case', label: '实务案例库', note: '实务参考，补充对照' }
+];
 
 function esc(value) {
   return String(value ?? '').replace(/[&<>"']/g, (char) => ({
@@ -81,6 +91,7 @@ function toast(text, kind = '') {
 
 async function init() {
   bindGlobal();
+  document.body.dataset.view = state.view; // 初始为卷宗视图，模型/模板选择器可见
   await Promise.all([loadHealth(), loadRules(), loadTemplates()]);
   await Promise.all([loadDocuments(true), loadJobs()]);
   const pollMs = Math.max(500, Number(state.health?.queuePollSeconds || 1) * 1000);
@@ -104,6 +115,86 @@ async function loadHealth() {
   } catch (error) {
     toast(`无法连接服务：${error.message}`, 'err');
   }
+  renderKbStatus();
+}
+
+/* ---------- 本地法律知识库状态（/api/health.kbStats） ---------- */
+
+function kbStats() {
+  const stats = state.health?.kbStats;
+  return stats && typeof stats === 'object' ? stats : null;
+}
+
+function kbCount(stats, key) {
+  const value = Number(stats?.[key]);
+  return Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function kbItems(stats) {
+  return KB_KINDS.map((kind) => ({ ...kind, count: kbCount(stats, kind.key) }));
+}
+
+// 规则页的完整卡片
+function kbCardHtml() {
+  const stats = kbStats();
+  if (!stats) {
+    return `<div class="kb-card is-off">
+      <div class="kb-head">
+        <h2>本地法律知识库</h2>
+        <span class="kb-total">未挂载</span>
+      </div>
+      <p class="kb-foot">服务未返回知识库统计，风险审查将仅依据合同正文与通用法律实务作答。</p>
+    </div>`;
+  }
+  const items = kbItems(stats);
+  const total = kbCount(stats, 'chunks') || items.reduce((sum, item) => sum + item.count, 0);
+  return `<div class="kb-card ${total ? '' : 'is-off'}">
+    <div class="kb-head">
+      <h2>本地法律知识库</h2>
+      <span class="kb-total">共 <strong>${total}</strong> 个切片</span>
+    </div>
+    <div class="kb-items">
+      ${items.map((item) => `
+        <div class="kb-item">
+          <span class="kb-label">${esc(item.label)}</span>
+          <strong>${item.count}</strong>
+          <span class="kb-sub">${esc(item.note)}</span>
+        </div>`).join('')}
+    </div>
+    <p class="kb-foot">${total
+      ? '风险审查时按条款检索并注入证据；未命中的部分仍按合同正文与通用法律实务作答。'
+      : '知识库目录为空，风险审查将仅依据合同正文与通用法律实务作答。'}</p>
+  </div>`;
+}
+
+// 风险审查视图顶部的紧凑状态条
+function kbStripHtml() {
+  const stats = kbStats();
+  if (!stats) {
+    return `<div class="kb-strip is-off">
+      <span class="kb-strip-title">本地知识库</span>
+      <span class="kb-strip-note">未挂载，本次审查仅依据合同正文与通用法律实务</span>
+    </div>`;
+  }
+  const items = kbItems(stats);
+  const total = kbCount(stats, 'chunks') || items.reduce((sum, item) => sum + item.count, 0);
+  return `<div class="kb-strip ${total ? '' : 'is-off'}">
+    <span class="kb-strip-title">本地知识库</span>
+    <span class="kb-strip-total">${total} 切片</span>
+    ${items.map((item) => `
+      <span class="kb-chip">
+        <span class="kb-chip-label">${esc(item.label)}</span>
+        <strong>${item.count}</strong>
+      </span>`).join('')}
+    <span class="kb-strip-note">${total ? '按条款检索后注入本次审查' : '目录为空，仅依据合同正文作答'}</span>
+  </div>`;
+}
+
+function renderKbStatus() {
+  const panel = $('#kbPanel');
+  if (!panel) return;
+  panel.hidden = false;
+  panel.innerHTML = kbCardHtml();
 }
 
 function fillModels(defaultModel) {
@@ -269,14 +360,6 @@ function bindGlobal() {
   $('#compareClose').addEventListener('click', closeCompare);
   $('#compareA').addEventListener('change', renderCompare);
   $('#compareB').addEventListener('change', renderCompare);
-  $('#reviewClose').addEventListener('click', closeReviewModal);
-  $('#reviewSend').addEventListener('click', sendReviewRequest);
-  $('#reviewQuestion').addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault();
-      sendReviewRequest();
-    }
-  });
   $('#historyClose').addEventListener('click', closeHistoryModal);
   $('#historyCancel').addEventListener('click', closeHistoryModal);
   $('#queueToggle').addEventListener('click', () => {
@@ -293,7 +376,7 @@ function bindGlobal() {
   $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeCandidateModal(); closeCompare(); closeReviewModal(); }
+    if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeCandidateModal(); closeCompare(); }
   });
 }
 
@@ -301,6 +384,8 @@ function showView(view) {
   state.view = view;
   $$('.view').forEach((section) => { section.hidden = section.id !== `${view}View`; });
   $$('.nav-item').forEach((item) => item.classList.toggle('active', item.dataset.view === view));
+  // 模型/模板只在卷宗视图有意义，其他视图隐藏，避免顶栏拥挤
+  document.body.dataset.view = view;
   if (location.hash !== `#${view}`) history.replaceState(null, '', `#${view}`);
   if (view === 'documents') { loadDocuments(false); loadJobs(); }
   if (view === 'rules') loadRules();
@@ -387,6 +472,11 @@ async function removeDocument(documentId) {
     await api(`/api/documents/${documentId}`, { method: 'DELETE' });
     if (state.selectedId === documentId) {
       state.selectedId = null;
+      resetReviewSession(null);
+      state.reviewExpandedId = null;
+      state.detailTab = 'extract';
+      state.currentDoc = null;
+      state.extraction = null;
       renderPaneEmpty();
     }
     await loadDocuments(false);
@@ -603,11 +693,11 @@ function renderPaneEmpty() {
   $('#detailPane').innerHTML = `
     <div class="pane-empty">
       <h2>选一份合同，或者上传新的</h2>
-      <p>抽取结果会把每个字段和原文摆在一起，复核时不用在文档和表单之间来回切。</p>
+      <p>抽取字段与风险审查并列呈现：字段直接进入复核表单，审查在对话里给结论。</p>
       <ol>
         <li>上传 PDF、Word 或文本，平台自动分块。</li>
         <li>规则库按条款检索，命中后注入本次抽取。</li>
-        <li>每个字段带原文引用，引用会回查，查不到就丢弃。</li>
+        <li>切换到「风险审查」，按甲方或乙方立场，结合本地法律知识库给出风险报告。</li>
       </ol>
     </div>`;
 }
@@ -639,9 +729,31 @@ function fieldsForCompare(a, b) {
 }
 
 function renderDetail(doc, extraction) {
+  // 同一文档重渲染（队列结算、版本切换、模板切换）时整块保留审查面板，
+  // 避免打断正在输入的问题、丢失焦点与对话滚动位置
+  const keepReviewPanel = state.reviewDocId === doc.id ? $('#panelReview') : null;
+  // 切文档时隔离审查会话：旧文档的进行中请求作废并中止，对话记录归零
+  if (state.reviewDocId !== doc.id) {
+    resetReviewSession(doc.id);
+    state.reviewExpandedId = null;
+  }
   state.currentDoc = doc;
   state.extraction = extraction;
   const pane = $('#detailPane');
+
+  // 复用旧面板时不再重新绑定事件（监听器仍在），只同步可见性与按钮状态
+  const mountReviewPanel = () => {
+    const fresh = $('#panelReview');
+    if (keepReviewPanel && fresh) {
+      fresh.replaceWith(keepReviewPanel);
+      keepReviewPanel.hidden = tab !== 'review';
+      const hint = keepReviewPanel.querySelector('#reviewDocHint');
+      if (hint && doc?.id) hint.textContent = `对《${doc.filename || '当前文档'}》进行审查，对话随文档保留`;
+      syncReviewControls();
+      return;
+    }
+    bindReviewPanel();
+  };
 
   const facts = [
     `<span>${esc(KIND_LABEL[doc.kind] || doc.kind)}</span>`,
@@ -650,11 +762,9 @@ function renderDetail(doc, extraction) {
   ];
   if (extraction) {
     facts.push(`<span>抽取于 <span class="num">${fmtDate(extraction.createdAt)}</span></span>`);
-    facts.push(`<span>模型 <span class="num">${esc(extraction.modelUsed)}</span></span>`);
     if (extraction.templateName) {
       facts.push(`<span>模板 <span class="num">${esc(extraction.templateName)} v${extraction.templateVersion ?? 1}</span></span>`);
     }
-    facts.push(`<span><span class="num">${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}</span> 秒</span>`);
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
 
@@ -666,6 +776,7 @@ function renderDetail(doc, extraction) {
     ? activeFields.filter((field) => metricFields[field.key]).length
     : Object.keys(metricFields).length;
   const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
+  // 三列且不与 .facts 重复：完整度、抽取用时、本次模型
   const metrics = extraction
     ? `<div class="metric-strip">
         <div class="metric ${metricMissing.length ? 'warn' : 'ok'}">
@@ -678,13 +789,22 @@ function renderDetail(doc, extraction) {
           <strong>${((extraction.latencyMs ?? 0) / 1000).toFixed(1)}s</strong>
         </div>
         <div class="metric">
-          <span class="metric-label">模型</span>
+          <span class="metric-label">本次模型</span>
           <strong class="metric-model">${esc(extraction.modelUsed)}</strong>
         </div>
       </div>`
     : '';
 
   const run = runButtonState(doc.id, extraction);
+  const tab = state.detailTab === 'review' ? 'review' : 'extract';
+  const turnCount = state.reviewThread.length;
+  const tabs = `
+    <div class="detail-tabs" role="tablist" aria-label="详情视图">
+      <button class="detail-tab ${tab === 'extract' ? 'active' : ''}" id="tabExtract" data-tab="extract"
+        type="button" role="tab" aria-selected="${tab === 'extract'}" aria-controls="panelExtract">抽取结果</button>
+      <button class="detail-tab ${tab === 'review' ? 'active' : ''}" id="tabReview" data-tab="review"
+        type="button" role="tab" aria-selected="${tab === 'review'}" aria-controls="panelReview">风险审查${turnCount ? `<span class="tab-count">${turnCount}</span>` : ''}</button>
+    </div>`;
 
   const head = `
     <div class="doc-head">
@@ -694,21 +814,33 @@ function renderDetail(doc, extraction) {
       <div class="doc-actions">
         <button class="button primary" id="runBtn" type="button"
           ${run.active ? 'disabled' : ''} title="${run.active ? '该文档已在队列中' : ''}">${run.label}</button>
-        <button class="button" id="reviewOpen" type="button">风险审查</button>
         ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
         ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
         <button class="button ghost" id="deleteBtn" type="button">删除</button>
       </div>
+      ${tabs}
     </div>`;
+
+  const bindTabs = () => {
+    pane.querySelectorAll('.detail-tab').forEach((button) => {
+      button.addEventListener('click', () => setDetailTab(button.dataset.tab));
+    });
+  };
 
   if (!extraction) {
     pane.innerHTML = `${head}
-      <div class="pane-empty" style="margin-top: 42px">
-        <p>这份合同还没有抽取记录。选择模型后开始，云端通常 6–20 秒，本地模型约 30 秒。</p>
+      <div id="panelExtract" class="tab-panel" role="tabpanel" aria-labelledby="tabExtract" ${tab === 'extract' ? '' : 'hidden'}>
+        <div class="pane-empty" style="margin-top: 42px">
+          <p>这份合同还没有抽取记录。选择模型后开始，云端通常 6–20 秒，本地模型约 30 秒。</p>
+        </div>
+      </div>
+      <div id="panelReview" class="tab-panel" role="tabpanel" aria-labelledby="tabReview" ${tab === 'review' ? '' : 'hidden'}>
+        ${reviewPanelHtml(doc)}
       </div>`;
     $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
     $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
-    $('#reviewOpen').addEventListener('click', () => openReviewModal(doc));
+    bindTabs();
+    mountReviewPanel();
     return;
   }
 
@@ -731,16 +863,14 @@ function renderDetail(doc, extraction) {
     </div>`;
   }).join('');
 
+  // 边注只放指标条没说的信息；完整性数值已在指标条展示，这里只补缺失字段名单
   const notes = [];
   const missing = extraction.missing || [];
-  const total = metricTotal;
   const missingLabels = missing.map((key) => activeFields.find((field) => field.key === key)?.label || key);
-  notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
-    ${missing.length
-      ? `字段 ${metricFilled}/${total}，缺失：${esc(missingLabels.join('、'))}`
-      : `字段 ${total}/${total}，全部找到`}
-    <div class="note-bar"><i style="width:${Math.round((metricFilled / total) * 100)}%"></i></div>
-  </div>`);
+  if (missing.length) {
+    notes.push(`<div class="note-item warn"><span class="note-title">缺失字段</span>
+      ${esc(missingLabels.join('、'))}</div>`);
+  }
   if (extraction.fallback) {
     notes.push(`<div class="note-item warn"><span class="note-title">模型</span>
       请求的 ${esc(extraction.modelRequested)} 不可用，已回退到 ${esc(extraction.modelUsed)}。</div>`);
@@ -757,37 +887,68 @@ function renderDetail(doc, extraction) {
     <label>${esc(field.label)}
       <input data-field="${esc(field.key)}" value="${esc(fields[field.key]?.value || '')}" placeholder="留空表示合同中不存在" />
     </label>`).join('');
+  const reviewedCount = activeFields.filter((field) => fields[field.key]?.reviewed).length;
+  const reviewOpen = state.reviewExpandedId === extraction.id;
+  const reviewBlock = `
+    <div class="review-block ${reviewOpen ? 'is-open' : ''}">
+      <div class="review-block-head">
+        <div class="section-label">人工复核</div>
+        <span class="review-block-meta">${reviewedCount
+          ? `已复核 ${reviewedCount}/${activeFields.length} 项`
+          : `共 ${activeFields.length} 个字段，未复核`}</span>
+        <button class="button small" id="toggleReview" type="button" aria-expanded="${reviewOpen}"
+          aria-controls="reviewEditor">${reviewOpen ? '收起' : '编辑 / 复核'}</button>
+      </div>
+      <div id="reviewEditor" class="review-editor" ${reviewOpen ? '' : 'hidden'}>
+        <div class="review-grid">${reviewInputs}</div>
+        <textarea id="reviewNote" rows="2" placeholder="复核说明（可选）"></textarea>
+        <div class="review-actions">
+          <span class="hint">只有改动过的字段会被保存；留空表示合同中不存在。</span>
+          <button class="button ghost" id="resetReview" type="button">还原</button>
+          <button class="button primary" id="saveReview" type="button">保存复核</button>
+        </div>
+      </div>
+    </div>`;
 
   pane.innerHTML = `${head}
     ${versionStrip}
-    <div class="result-layout">
-      <div>
-        <div class="section-label">字段与原文</div>
-        <div class="proof-list">${rows}</div>
+    <div id="panelExtract" class="tab-panel" role="tabpanel" aria-labelledby="tabExtract" ${tab === 'extract' ? '' : 'hidden'}>
+      <div class="result-layout">
+        <div class="result-main">
+          <div class="section-label">抽取字段</div>
+          <div class="proof-list">${rows}</div>
+        </div>
+        <aside class="margin-notes">
+          <div class="section-label">边注</div>
+          ${notes.join('')}
+        </aside>
       </div>
-      <aside class="margin-notes">
-        <div class="section-label">边注</div>
-        ${notes.join('')}
-      </aside>
+      ${reviewBlock}
     </div>
-    <div class="review-block">
-      <div class="section-label">人工复核</div>
-      <div class="review-grid">${reviewInputs}</div>
-      <textarea id="reviewNote" rows="2" placeholder="复核说明（可选）"></textarea>
-      <div class="review-actions">
-        <span class="hint">只有改动过的字段会被保存；留空表示合同中不存在。</span>
-        <button class="button ghost" id="resetReview" type="button">还原</button>
-        <button class="button primary" id="saveReview" type="button">保存复核</button>
-      </div>
+    <div id="panelReview" class="tab-panel" role="tabpanel" aria-labelledby="tabReview" ${tab === 'review' ? '' : 'hidden'}>
+      ${reviewPanelHtml(doc)}
     </div>`;
 
   $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
   $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
-  $('#reviewOpen').addEventListener('click', () => openReviewModal(doc));
   $('#exportXlsx').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=xlsx`; });
   $('#exportJson').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=json`; });
   $('#resetReview').addEventListener('click', () => renderDetail(doc, extraction));
   $('#saveReview').addEventListener('click', saveReview);
+  $('#toggleReview').addEventListener('click', () => {
+    state.reviewExpandedId = reviewOpen ? null : extraction.id;
+    const block = $('.review-block');
+    const editor = $('#reviewEditor');
+    const button = $('#toggleReview');
+    const open = state.reviewExpandedId === extraction.id;
+    block.classList.toggle('is-open', open);
+    editor.hidden = !open;
+    button.setAttribute('aria-expanded', String(open));
+    button.textContent = open ? '收起' : '编辑 / 复核';
+    if (open) editor.querySelector('input')?.focus();
+  });
+  bindTabs();
+  mountReviewPanel();
   pane.querySelectorAll('.version-chip').forEach((chip) => {
     chip.addEventListener('click', () => openVersion(chip.dataset.versionId));
   });
@@ -820,6 +981,31 @@ function openVersion(versionId) {
   if (!ext) return;
   state.viewingExtractionId = versionId;
   renderDetail(state.currentDoc, ext);
+}
+
+function setDetailTab(tab) {
+  const next = tab === 'review' ? 'review' : 'extract';
+  if (state.detailTab === next) return;
+  state.detailTab = next;
+  // 切 Tab 不重建整页：只切换面板可见性，保留当前文档的审查对话与未发送的输入
+  const extractPanel = $('#panelExtract');
+  const reviewPanel = $('#panelReview');
+  if (extractPanel && reviewPanel) {
+    extractPanel.hidden = next !== 'extract';
+    reviewPanel.hidden = next !== 'review';
+    $$('.detail-tab').forEach((button) => {
+      const active = button.dataset.tab === next;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+    });
+    if (next === 'review') {
+      const thread = $('#reviewThread');
+      if (thread) thread.scrollTop = thread.scrollHeight;
+      $('#reviewQuestion')?.focus();
+    }
+    return;
+  }
+  if (state.currentDoc) renderDetail(state.currentDoc, state.extraction);
 }
 
 function openCompare() {
@@ -919,64 +1105,179 @@ function renderReviewThread() {
     node.innerHTML = '<div class="review-empty">先确认立场，然后提问；缺省问题将进行整体风险审查。</div>';
     return;
   }
-  node.innerHTML = state.reviewThread.map((turn) => {
-    const q = `<div class="rv-msg rv-user"><div class="rv-role">我</div><div class="rv-bubble">${esc(turn.question || '整体风险审查')}</div></div>`;
-    let a = '<div class="rv-msg rv-loading"><div class="rv-role">审查助手</div><div class="rv-bubble">审查中…</div></div>';
+  node.innerHTML = state.reviewThread.map((turn, index) => {
+    const q = `<div class="rv-msg rv-user">
+      <div class="rv-role">提问 · ${esc(turn.party || '甲方')}立场</div>
+      <div class="rv-bubble">${esc(turn.question || '整体风险审查')}</div>
+    </div>`;
+    let a = `<div class="rv-msg rv-loading">
+      <div class="rv-role">审查助手</div>
+      <div class="rv-bubble">审查中…</div>
+    </div>`;
     if (turn.answer !== undefined && turn.answer !== null) {
-      a = `<div class="rv-msg rv-ai"><div class="rv-role">审查助手${turn.party ? ' · ' + esc(turn.party) : ''}</div>
-        <div class="rv-bubble">${renderReviewMarkdown(turn.answer)}
-        ${turn.truncated ? '<div class="rv-truncated">正文已截断，建议分段发送以获得完整审查。</div>' : ''}
-        </div></div>`;
+      const meta = [
+        turn.party ? `${esc(turn.party)}立场` : '',
+        turn.modelUsed ? esc(turn.modelUsed) : '',
+        turn.latencyMs ? `${(turn.latencyMs / 1000).toFixed(1)} 秒` : ''
+      ].filter(Boolean).join(' · ');
+      a = `<div class="rv-msg rv-ai">
+        <div class="rv-role">审查报告 · ${meta || '风险审查'}</div>
+        <div class="rv-bubble">
+          <div class="rv-report">${renderReviewMarkdown(turn.answer)}</div>
+          ${turn.truncated ? '<div class="rv-truncated">正文已截断，建议分段发送以获得完整审查。</div>' : ''}
+        </div>
+      </div>`;
     } else if (turn.error) {
-      a = `<div class="rv-msg rv-err"><div class="rv-role">审查助手</div><div class="rv-bubble">${esc(turn.error)}</div></div>`;
+      a = `<div class="rv-msg rv-err">
+        <div class="rv-role">审查助手</div>
+        <div class="rv-bubble">${esc(turn.error)}</div>
+      </div>`;
     }
-    return q + a;
+    return `<div class="rv-turn" data-turn="${index}">${q}${a}</div>`;
   }).join('');
   node.scrollTop = node.scrollHeight;
 }
 
-function resetReviewSendBtn() {
-  const sendBtn = $('#reviewSend');
-  if (sendBtn) {
-    sendBtn.disabled = false;
-    sendBtn.textContent = '发送';
+// 审查面板骨架：知识库状态条 + 立场/问题输入 + 对话区，渲染进 #panelReview
+function reviewPanelHtml(doc) {
+  const busy = Boolean(state.reviewBusy);
+  return `
+    <div class="review-pane">
+      ${kbStripHtml()}
+      <div class="review-setup">
+        <label class="review-party">审查立场
+          <select id="reviewParty">
+            <option value="甲方"${state.reviewParty === '甲方' ? ' selected' : ''}>甲方</option>
+            <option value="乙方"${state.reviewParty === '乙方' ? ' selected' : ''}>乙方</option>
+          </select>
+        </label>
+        <span class="hint" id="reviewDocHint">${doc?.id
+          ? `对《${esc(doc.filename || '当前文档')}》进行审查，对话随文档保留`
+          : '请先选择一份文档再进行风险审查'}</span>
+        ${state.reviewThread.length
+          ? '<button class="button small ghost" id="reviewClear" type="button">清空对话</button>'
+          : ''}
+      </div>
+      <div id="reviewThread" class="review-thread" aria-live="polite"></div>
+      <div class="review-input-row">
+        <input id="reviewQuestion" class="text" value="${esc(state.reviewDraft)}"
+          placeholder="例如：帮我审查付款和验收条款的风险（留空则做整体风险审查）" />
+        <button class="button primary" id="reviewSend" type="button" ${busy ? 'disabled' : ''}>${busy ? '审查中' : '发送'}</button>
+        <button class="button ghost" id="reviewStop" type="button" ${busy ? '' : 'hidden'}>中止</button>
+      </div>
+      <div id="reviewNotice" class="notice" hidden></div>
+    </div>`;
+}
+
+function bindReviewPanel() {
+  const party = $('#reviewParty');
+  const question = $('#reviewQuestion');
+  const send = $('#reviewSend');
+  if (!party || !question || !send) return;
+  party.addEventListener('change', () => { state.reviewParty = party.value; });
+  question.addEventListener('input', () => { state.reviewDraft = question.value; });
+  question.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendReviewRequest();
+    }
+  });
+  send.addEventListener('click', sendReviewRequest);
+  $('#reviewStop')?.addEventListener('click', stopReviewRequest);
+  $('#reviewClear')?.addEventListener('click', clearReviewThread);
+  renderReviewThread();
+  syncReviewControls();
+}
+
+function clearReviewThread() {
+  if (state.reviewBusy) return;
+  state.reviewThread = [];
+  hideNotice('#reviewNotice');
+  renderReviewThread();
+  syncReviewTabCount();
+  syncReviewClear();
+}
+
+function syncReviewTabCount() {
+  const tab = $('#tabReview');
+  if (!tab) return;
+  const count = state.reviewThread.length;
+  const badge = tab.querySelector('.tab-count');
+  if (count) {
+    if (badge) badge.textContent = String(count);
+    else tab.insertAdjacentHTML('beforeend', `<span class="tab-count">${count}</span>`);
+  } else if (badge) {
+    badge.remove();
   }
 }
 
-function openReviewModal(doc) {
+function syncReviewControls() {
+  const send = $('#reviewSend');
+  const stop = $('#reviewStop');
+  if (send) {
+    send.disabled = Boolean(state.reviewBusy);
+    send.textContent = state.reviewBusy ? '审查中' : '发送';
+  }
+  if (stop) stop.hidden = !state.reviewBusy;
+  syncReviewClear();
+}
+
+// 「清空对话」只在有对话时出现；不重建整个面板，避免打断输入
+function syncReviewClear() {
+  const setup = document.querySelector('.review-setup');
+  if (!setup) return;
+  const existing = $('#reviewClear');
+  const want = state.reviewThread.length > 0;
+  if (want && !existing) {
+    const button = document.createElement('button');
+    button.className = 'button small ghost';
+    button.id = 'reviewClear';
+    button.type = 'button';
+    button.textContent = '清空对话';
+    button.addEventListener('click', clearReviewThread);
+    setup.appendChild(button);
+  } else if (!want && existing) {
+    existing.remove();
+  }
+}
+
+// 切换文档：作废并中止在途请求，对话记录按文档隔离重置
+function resetReviewSession(documentId) {
   reviewToken += 1;
   if (reviewAbort) {
     reviewAbort.abort();
     reviewAbort = null;
   }
   state.reviewBusy = false;
-  resetReviewSendBtn();
   state.reviewThread = [];
-  const hint = $('#reviewDocHint');
-  if (hint) hint.textContent = doc?.id ? `将对《${doc.filename || '当前文档'}》进行审查` : '请先选择一份文档再进行风险审查';
-  $('#reviewQuestion').value = '';
+  state.reviewDraft = '';
+  state.reviewParty = '甲方';
+  state.reviewDocId = documentId || null;
   hideNotice('#reviewNotice');
-  renderReviewThread();
-  $('#reviewModal').hidden = false;
-  setTimeout(() => $('#reviewQuestion')?.focus(), 0);
 }
 
-function closeReviewModal() {
-  reviewToken += 1; // 作废并中止进行中的审查请求
+function stopReviewRequest() {
+  if (!state.reviewBusy) return;
+  reviewToken += 1; // 作废在途响应
   if (reviewAbort) {
     reviewAbort.abort();
     reviewAbort = null;
   }
+  const turn = state.reviewThread[state.reviewThread.length - 1];
+  if (turn && turn.answer === undefined && !turn.error) {
+    turn.error = '已中止本次审查';
+  }
   state.reviewBusy = false;
-  resetReviewSendBtn();
-  $('#reviewModal').hidden = true;
+  syncReviewControls();
+  renderReviewThread();
 }
 
 async function sendReviewRequest() {
   if (state.reviewBusy) return;
   const input = $('#reviewQuestion');
   const question = (input?.value || '').trim();
-  const party = $('#reviewParty')?.value || '甲方';
+  const party = $('#reviewParty')?.value || state.reviewParty || '甲方';
+  state.reviewParty = party;
   const doc = state.currentDoc;
   if (!doc?.id) {
     showNotice('#reviewNotice', 'err', '请先选择一份文档再进行风险审查');
@@ -986,7 +1287,10 @@ async function sendReviewRequest() {
   const turn = { question, party, answer: undefined };
   state.reviewThread.push(turn);
   renderReviewThread();
+  syncReviewTabCount();
+  syncReviewClear();
   if (input) input.value = '';
+  state.reviewDraft = '';
   hideNotice('#reviewNotice');
 
   const history = state.reviewThread
@@ -1007,11 +1311,7 @@ async function sendReviewRequest() {
   const controller = new AbortController();
   reviewAbort = controller;
   state.reviewBusy = true;
-  const sendBtn = $('#reviewSend');
-  if (sendBtn) {
-    sendBtn.disabled = true;
-    sendBtn.textContent = '审查中';
-  }
+  syncReviewControls();
 
   try {
     const data = await api('/api/review', {
@@ -1025,15 +1325,20 @@ async function sendReviewRequest() {
     turn.party = data.party ?? party;
     turn.truncated = Boolean(data.truncated);
     turn.modelUsed = data.modelUsed;
+    turn.latencyMs = data.latencyMs;
   } catch (error) {
     if (token !== reviewToken) return;
-    const code = error?.code;
-    turn.error = REVIEW_ERR_LABEL[code] || error.message;
+    if (error?.name === 'AbortError') {
+      if (turn.answer === undefined && !turn.error) turn.error = '已中止本次审查';
+    } else {
+      const code = error?.code;
+      turn.error = REVIEW_ERR_LABEL[code] || error.message;
+    }
   } finally {
     if (token === reviewToken) {
       reviewAbort = null;
       state.reviewBusy = false;
-      resetReviewSendBtn();
+      syncReviewControls();
       renderReviewThread();
     }
   }

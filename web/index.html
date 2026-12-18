@@ -4,7 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>合同抽取 · 卷宗工作台</title>
-<link rel="stylesheet" href="/styles.css?v=20261119e" />
+<link rel="stylesheet" href="/styles.css?v=20261218d" />
 </head>
 <body>
 <header class="masthead">
@@ -20,6 +20,7 @@
   </nav>
 
   <div class="masthead-tools">
+    <div class="pickers" id="docPickers">
     <label class="model-picker">
       <span>模型</span>
       <select id="extractModel" aria-label="抽取模型"></select>
@@ -28,6 +29,7 @@
       <span>模板</span>
       <select id="extractTemplate" aria-label="字段模板"></select>
     </label>
+    </div>
     <label class="button primary" for="fileInput">批量上传合同</label>
     <input id="fileInput" type="file" accept=".pdf,.docx,.txt,.md" multiple hidden />
   </div>
@@ -77,6 +79,8 @@
     </header>
 
     <div id="ruleNotice" class="notice" hidden></div>
+
+    <section id="kbPanel" class="kb-panel" aria-label="法律知识库状态" hidden></section>
 
     <div class="rules-layout">
       <div class="rules-main">
@@ -212,34 +216,6 @@
   </div>
 </div>
 
-<div id="reviewModal" class="modal" hidden>
-  <div class="modal-card review-modal">
-    <div class="modal-head">
-      <h2>合同风险审查</h2>
-      <button class="icon-btn" id="reviewClose" type="button" aria-label="关闭">×</button>
-    </div>
-    <div class="modal-body">
-      <div class="review-setup">
-        <label class="review-party">审查立场
-          <select id="reviewParty">
-            <option value="甲方">甲方</option>
-            <option value="乙方">乙方</option>
-          </select>
-        </label>
-        <span class="hint" id="reviewDocHint">将对当前卷宗文档进行审查</span>
-      </div>
-      <div id="reviewThread" class="review-thread">
-        <div class="review-empty">先确认立场，然后提问；缺省问题将进行整体风险审查。</div>
-      </div>
-      <div class="review-input-row">
-        <input id="reviewQuestion" class="text" placeholder="例如：帮我审查付款和验收条款的风险" />
-        <button class="button primary" id="reviewSend" type="button">发送</button>
-      </div>
-      <div id="reviewNotice" class="notice" hidden></div>
-    </div>
-  </div>
-</div>
-
 <div id="historyModal" class="modal" hidden>
   <div class="modal-card">
     <div class="modal-head">
@@ -271,6 +247,6 @@
     </div>
   </div>
 </div>
-<script src="/app.js?v=20261119e"></script>
+<script src="/app.js?v=20261218d"></script>
 </body>
 </html>
