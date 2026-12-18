@@ -38,6 +38,8 @@
   "concurrency": 3,
   "rulesPerChunk": 8,
   "maxTokens": 1600,
+  "reviewMaxChars": 16000,
+  "reviewMaxTokens": 2400,
   "queueConcurrency": 2,
   "queuePollSeconds": 1
 }
