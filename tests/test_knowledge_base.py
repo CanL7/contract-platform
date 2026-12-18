@@ -76,7 +76,7 @@ class KnowledgeBaseTest(unittest.TestCase):
 
     def test_review_entrypoint(self) -> None:
         from app.review import retrieve_review_context
-        rows = retrieve_review_context("验收无期限的付款条款", top_k=2)
+        rows = retrieve_review_context("验收无期限的付款条款", "甲方应于验收合格后付款", "甲方")
         self.assertTrue(rows)
         self.assertTrue(all("source" in row and "content" in row for row in rows))
 
