@@ -1,4 +1,4 @@
-"""核心逻辑测试：规则、解析、分块、证据回查、接口。
+"""核心逻辑测试：规则、解析、分块、合并与接口。
 
 直接运行：.venv/Scripts/python tests/test_core.py
 """
@@ -23,8 +23,7 @@ from app import queue, rules, store  # noqa: E402
 from app.api import app  # noqa: E402
 from app.chunking import split_pages  # noqa: E402
 from app.errors import PlatformError  # noqa: E402
-from app.extraction import (locate_in_pages, locate_quote, merge, system_prompt,  # noqa: E402
-                            validate, verify_quote)
+from app.extraction import merge, system_prompt, validate  # noqa: E402
 from app.parsers import parse_document  # noqa: E402
 
 SAMPLES = ROOT / "samples"
@@ -144,23 +143,15 @@ def test_ocr() -> None:
           and "186,000.00" in scanned.pages[0].text, scanned.pages[0].text[:120])
 
 
-def test_evidence_and_merge() -> None:
-    source = "乙方逾期交付的，每逾期一日按合同总价的 0.5‰ 支付违约金。"
-    check("证据命中", verify_quote("按合同总价的 0.5‰ 支付违约金", source)[0])
-    check("证据回查拒绝改写", not verify_quote("按合同总价的百分之一支付违约金", source)[0])
-    check("证据回查拒绝过短", not verify_quote("违约金", source)[0])
-
+def test_merge_and_validate() -> None:
     hits = [
         {"key": "amount", "value": "人民币柒拾贰万元整（￥720,000.00）", "quote": "合同总价为人民币柒拾贰万元整",
-         "page": 1, "verified": True, "offsetStart": 10, "offsetEnd": 22},
-        {"key": "payment", "value": "预付 30%", "quote": "支付合同总价的 30%", "page": 1, "verified": True},
-        {"key": "payment", "value": "尾款 70%", "quote": "支付剩余 70%", "page": 2, "verified": True},
-        {"key": "amount", "value": "编造的金额", "quote": "原文没有这句", "page": 1, "verified": False},
+         "page": 1},
+        {"key": "payment", "value": "预付 30%", "quote": "支付合同总价的 30%", "page": 1},
+        {"key": "payment", "value": "尾款 70%", "quote": "支付剩余 70%", "page": 2},
     ]
-    fields, rejected, missing = merge(hits)
+    fields, _rejected, missing = merge(hits)
     check("合并多值", fields["payment"]["value"] == "预付 30%；尾款 70%", fields["payment"]["value"])
-    check("合并保留偏移", fields["amount"]["offsetStart"] == 10 and fields["amount"]["offsetEnd"] == 22)
-    check("丢弃未回查候选", len(rejected) == 1)
     check("缺失字段", "breach" in missing)
 
     warnings = validate({
@@ -168,11 +159,6 @@ def test_evidence_and_merge() -> None:
         "payment": {"value": "首付 20,000 元；尾款 50,000 元"},
     })
     check("付款合计校验", any("不一致" in warning for warning in warnings), str(warnings))
-
-
-def _utf16_slice(text: str, start: int, end: int) -> str:
-    """按 UTF-16 码元偏移切片，校验后端偏移与前端 String.slice 对齐。"""
-    return text.encode("utf-16-le")[start * 2:end * 2].decode("utf-16-le")
 
 
 def test_templates() -> None:
@@ -234,43 +220,6 @@ def test_templates() -> None:
         check("删除模板", client.delete(f"/api/templates/{template_id}").status_code == 200)
 
 
-def test_locate_quote() -> None:
-    page_text = "甲方：某公司\n乙方：另一公司\n合同总价为人民币柒拾贰万元整，分三期支付。"
-    target = "合同总价为人民币柒拾贰万元整"
-    hit = locate_quote(page_text, target)
-    check("定位精确区间", hit is not None and page_text[hit[0]:hit[1]] == target, str(hit))
-    cross_line = locate_quote(page_text, "某公司\n乙方")
-    check("定位跨行", cross_line is not None and page_text[cross_line[0]:cross_line[1]] == "某公司\n乙方",
-          str(cross_line))
-    flexible = locate_quote(page_text, "某公司 乙方")
-    check("定位空白弹性", flexible is not None and page_text[flexible[0]:flexible[1]] == "某公司\n乙方",
-          str(flexible))
-    check("定位未命中返回空", locate_quote(page_text, "原文没有这句") is None)
-
-    pages = {1: "第一页内容，合同总价另见下页。", 2: "第二页：合同总价为人民币壹万元整。"}
-    located = locate_in_pages(pages, 1, 2, 1, "合同总价为人民币壹万元整")
-    check("跨页定位到真实页", located is not None and located[0] == 2, str(located))
-    if located:
-        page, start, end = located
-        check("跨页区间正确", pages[page][start:end] == "合同总价为人民币壹万元整", str(located))
-    check("跨页未命中返回空", locate_in_pages(pages, 1, 2, 1, "原文没有这句") is None)
-
-    ellipsis_text = "甲方应支付…中间…乙方开票…结尾…乙方收款。"
-    ellipsis = locate_quote(ellipsis_text, "甲方…乙方")
-    check("省略号最小匹配", ellipsis is not None
-          and _utf16_slice(ellipsis_text, ellipsis[0], ellipsis[1]) == "甲方应支付…中间…乙方",
-          str(ellipsis))
-    check("尾段在前段之前返回空",
-          locate_quote("乙方应开具发票。中间内容。甲方应支付价款。", "甲方…乙方") is None)
-    check("省略号间隔超限返回空",
-          locate_quote("甲方" + "无" * 60 + "乙方", "甲方…乙方") is None)
-
-    rare = "𠮷𠮷" + target
-    rare_hit = locate_quote(rare, target)
-    check("UTF-16 码元偏移", rare_hit is not None
-          and _utf16_slice(rare, rare_hit[0], rare_hit[1]) == target, str(rare_hit))
-
-
 def test_api() -> None:
     with TestClient(app) as client:
         health = client.get("/api/health").json()
@@ -285,11 +234,6 @@ def test_api() -> None:
 
         detail = client.get(f"/api/documents/{document_id}").json()
         check("文档详情", detail["document"]["id"] == document_id)
-
-        text_page = client.get(f"/api/documents/{document_id}/text?page=1").json()
-        check("原文接口", text_page.get("page") == 1 and len(text_page.get("text", "")) > 0)
-        out_of_range = client.get(f"/api/documents/{document_id}/text?page=99")
-        check("原文接口页码越界", out_of_range.status_code == 404)
 
         rule_list = client.get("/api/rules").json()["rules"]
         check("规则接口", len(rule_list) >= 4)
@@ -548,9 +492,8 @@ def main() -> int:
         test_parsers()
         test_tables()
         test_ocr()
-        test_evidence_and_merge()
+        test_merge_and_validate()
         test_templates()
-        test_locate_quote()
         test_api()
         test_system_prompt_layering()
         test_review_api()

@@ -19,7 +19,9 @@ const state = {
   historyRuleId: null,
   templates: [],
   editingTemplate: null,
-  candidates: []
+  candidates: [],
+  reviewThread: [],
+  reviewBusy: false
 };
 
 const KIND_LABEL = { pdf: 'PDF', docx: 'Word', text: '文本' };
@@ -36,7 +38,10 @@ async function api(path, options = {}) {
   const isJson = (response.headers.get('content-type') || '').includes('application/json');
   const body = isJson ? await response.json() : await response.text();
   if (!response.ok) {
-    throw new Error(body?.error?.message || body?.detail || `请求失败（HTTP ${response.status}）`);
+    const err = new Error(body?.error?.message || body?.detail || `请求失败（HTTP ${response.status}）`);
+    err.code = body?.error?.code;
+    err.status = response.status;
+    throw err;
   }
   return body;
 }
@@ -122,6 +127,13 @@ async function loadTemplates() {
   fillTemplateSelect();
 }
 
+function applyTemplateFields(templateId) {
+  const tpl = state.templates.find((item) => item.id === templateId);
+  if (tpl && Array.isArray(tpl.fields) && tpl.fields.length) {
+    state.fields = tpl.fields;
+  }
+}
+
 function fillTemplateSelect() {
   const select = $('#extractTemplate');
   if (!select) return;
@@ -134,13 +146,23 @@ function fillTemplateSelect() {
   } catch (_error) {
     saved = null;
   }
-  if (saved && state.templates.some((tpl) => tpl.id === saved)) select.value = saved;
+  // 仅当保存的 id 仍存在时采用，否则回落到第一个模板并写回，避免残留失效 id
+  const valid = saved && state.templates.some((tpl) => tpl.id === saved);
+  if (valid) select.value = saved;
+  else if (state.templates.length) {
+    select.value = state.templates[0].id;
+    try { localStorage.setItem('extractTemplateId', select.value); } catch (_error) { /* 忽略 */ }
+  }
+  applyTemplateFields(select.value);
   select.onchange = () => {
     try {
       localStorage.setItem('extractTemplateId', select.value);
     } catch (_error) {
       /* 忽略隐私模式下的存储失败 */
     }
+    applyTemplateFields(select.value);
+    // 切换到自定义模板后，立即按新字段重渲染当前卷宗，避免沿用内置字段
+    if (state.currentDoc) renderDetail(state.currentDoc, state.extraction);
   };
 }
 
@@ -247,7 +269,14 @@ function bindGlobal() {
   $('#compareClose').addEventListener('click', closeCompare);
   $('#compareA').addEventListener('change', renderCompare);
   $('#compareB').addEventListener('change', renderCompare);
-  $('#textModalClose').addEventListener('click', closeTextModal);
+  $('#reviewClose').addEventListener('click', closeReviewModal);
+  $('#reviewSend').addEventListener('click', sendReviewRequest);
+  $('#reviewQuestion').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      sendReviewRequest();
+    }
+  });
   $('#historyClose').addEventListener('click', closeHistoryModal);
   $('#historyCancel').addEventListener('click', closeHistoryModal);
   $('#queueToggle').addEventListener('click', () => {
@@ -264,7 +293,7 @@ function bindGlobal() {
   $('#candidateConfirm').addEventListener('click', confirmCandidates);
   $('#searchBtn').addEventListener('click', searchRules);
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeTextModal(); closeCandidateModal(); closeCompare(); }
+    if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeCandidateModal(); closeCompare(); closeReviewModal(); }
   });
 }
 
@@ -583,6 +612,32 @@ function renderPaneEmpty() {
     </div>`;
 }
 
+function fieldsForExtraction(extraction) {
+  if (extraction?.templateId) {
+    const tpl = state.templates.find((item) => item.id === extraction.templateId);
+    if (tpl && Array.isArray(tpl.fields) && tpl.fields.length) return tpl.fields;
+  }
+  const existing = extraction?.fields || {};
+  const missing = Array.isArray(extraction?.missing) ? extraction.missing : [];
+  const keys = [...Object.keys(existing), ...missing.filter((key) => !existing[key])];
+  if (keys.length) {
+    return keys.map((key) => ({ key, label: existing[key]?.label || state.fields.find((field) => field.key === key)?.label || key }));
+  }
+  return state.fields;
+}
+
+function fieldsForCompare(a, b) {
+  const merged = [];
+  const seen = new Set();
+  [...fieldsForExtraction(a), ...fieldsForExtraction(b)].forEach((field) => {
+    if (!seen.has(field.key)) {
+      seen.add(field.key);
+      merged.push(field);
+    }
+  });
+  return merged.length ? merged : state.fields;
+}
+
 function renderDetail(doc, extraction) {
   state.currentDoc = doc;
   state.extraction = extraction;
@@ -603,12 +658,12 @@ function renderDetail(doc, extraction) {
     if (extraction.fallback) facts.push('<span>已回退模型</span>');
   }
 
+  const activeFields = fieldsForExtraction(extraction);
   const metricFields = extraction?.fields || {};
   const metricMissing = extraction?.missing || [];
-  const metricStats = extraction?.stats || {};
-  const metricTotal = state.fields.length || 12;
-  const metricFilled = state.fields.length
-    ? state.fields.filter((field) => metricFields[field.key]).length
+  const metricTotal = activeFields.length || 12;
+  const metricFilled = activeFields.length
+    ? activeFields.filter((field) => metricFields[field.key]).length
     : Object.keys(metricFields).length;
   const metricPercent = metricTotal ? Math.round((metricFilled / metricTotal) * 100) : 0;
   const metrics = extraction
@@ -617,10 +672,6 @@ function renderDetail(doc, extraction) {
           <span class="metric-label">字段完整度</span>
           <strong>${metricFilled}/${metricTotal}</strong>
           <div class="metric-bar"><i style="width:${metricPercent}%"></i></div>
-        </div>
-        <div class="metric ${metricStats.verified === metricStats.hits ? 'ok' : ''}">
-          <span class="metric-label">原文回查</span>
-          <strong>${metricStats.verified ?? 0}/${metricStats.hits ?? 0}</strong>
         </div>
         <div class="metric">
           <span class="metric-label">抽取用时</span>
@@ -643,6 +694,7 @@ function renderDetail(doc, extraction) {
       <div class="doc-actions">
         <button class="button primary" id="runBtn" type="button"
           ${run.active ? 'disabled' : ''} title="${run.active ? '该文档已在队列中' : ''}">${run.label}</button>
+        <button class="button" id="reviewOpen" type="button">风险审查</button>
         ${extraction ? '<button class="button" id="exportXlsx" type="button">导出 Excel</button>' : ''}
         ${extraction ? '<button class="button" id="exportJson" type="button">导出 JSON</button>' : ''}
         <button class="button ghost" id="deleteBtn" type="button">删除</button>
@@ -656,12 +708,13 @@ function renderDetail(doc, extraction) {
       </div>`;
     $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
     $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
+    $('#reviewOpen').addEventListener('click', () => openReviewModal(doc));
     return;
   }
 
   const versionStrip = renderVersionStrip(extraction);
   const fields = extraction.fields || {};
-  const rows = state.fields.map((field, index) => {
+  const rows = activeFields.map((field, index) => {
     const item = fields[field.key];
     const delay = Math.min(index * 24, 240);
     if (!item) {
@@ -670,37 +723,24 @@ function renderDetail(doc, extraction) {
         <div class="field-value missing">未在合同中找到</div>
       </div>`;
     }
-    const page = item.page
-      ? `<button class="pagemark page-link" type="button" data-locate
-           data-page="${esc(item.page)}" data-start="${esc(item.offsetStart ?? '')}"
-           data-end="${esc(item.offsetEnd ?? '')}" data-quote="${esc(item.quote || '')}"
-           title="查看原文">第 ${item.page} 页</button>`
-      : '';
-    const quote = item.quote
-      ? `<details><summary>原文</summary><div class="quote">${esc(item.quote)}</div></details>`
-      : '';
     return `<div class="proof-row" style="animation-delay:${delay}ms">
       <div class="field-label">${esc(item.label || field.label)}</div>
       <div>
-        <div class="field-value">${esc(item.value)}${page}</div>
-        ${quote}
+        <div class="field-value">${esc(item.value)}</div>
       </div>
     </div>`;
   }).join('');
 
   const notes = [];
-  const stats = extraction.stats || {};
   const missing = extraction.missing || [];
   const total = metricTotal;
-  const missingLabels = missing.map((key) => state.fields.find((field) => field.key === key)?.label || key);
+  const missingLabels = missing.map((key) => activeFields.find((field) => field.key === key)?.label || key);
   notes.push(`<div class="note-item ${missing.length ? 'warn' : 'ok'}"><span class="note-title">完整性</span>
     ${missing.length
       ? `字段 ${metricFilled}/${total}，缺失：${esc(missingLabels.join('、'))}`
       : `字段 ${total}/${total}，全部找到`}
     <div class="note-bar"><i style="width:${Math.round((metricFilled / total) * 100)}%"></i></div>
   </div>`);
-  notes.push(`<div class="note-item ${stats.verified === stats.hits ? 'ok' : ''}"><span class="note-title">回查</span>
-    命中 ${stats.hits ?? 0} 条候选，${stats.verified ?? 0} 条通过原文核对。</div>`);
   if (extraction.fallback) {
     notes.push(`<div class="note-item warn"><span class="note-title">模型</span>
       请求的 ${esc(extraction.modelRequested)} 不可用，已回退到 ${esc(extraction.modelUsed)}。</div>`);
@@ -708,16 +748,12 @@ function renderDetail(doc, extraction) {
   (extraction.warnings || []).forEach((warning) => {
     notes.push(`<div class="note-item warn"><span class="note-title">提示</span>${esc(warning)}</div>`);
   });
-  if (extraction.rejected?.length) {
-    notes.push(`<div class="note-item warn"><span class="note-title">丢弃</span>
-      ${extraction.rejected.length} 条引用在原文中核对不到：${esc(extraction.rejected.map((item) => item.key).join('、'))}</div>`);
-  }
   if (extraction.rules?.length) {
     notes.push(`<div class="note-item"><span class="note-title">规则</span>
       ${esc(extraction.rules.map((rule) => rule.title).join('、'))}</div>`);
   }
 
-  const reviewInputs = state.fields.map((field) => `
+  const reviewInputs = activeFields.map((field) => `
     <label>${esc(field.label)}
       <input data-field="${esc(field.key)}" value="${esc(fields[field.key]?.value || '')}" placeholder="留空表示合同中不存在" />
     </label>`).join('');
@@ -747,6 +783,7 @@ function renderDetail(doc, extraction) {
 
   $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
   $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
+  $('#reviewOpen').addEventListener('click', () => openReviewModal(doc));
   $('#exportXlsx').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=xlsx`; });
   $('#exportJson').addEventListener('click', () => { window.location = `/api/extractions/${extraction.id}/export?format=json`; });
   $('#resetReview').addEventListener('click', () => renderDetail(doc, extraction));
@@ -756,9 +793,6 @@ function renderDetail(doc, extraction) {
   });
   const compareBtn = $('#compareBtn');
   if (compareBtn) compareBtn.addEventListener('click', openCompare);
-  pane.querySelectorAll('[data-locate]').forEach((button) => {
-    button.addEventListener('click', () => openSourceFromButton(button));
-  });
 }
 
 /* ---------- 抽取版本历史 ---------- */
@@ -808,8 +842,9 @@ function renderCompare() {
   const a = state.extractions.find((item) => item.id === $('#compareA').value);
   const b = state.extractions.find((item) => item.id === $('#compareB').value);
   if (!a || !b) return;
+  const compareFields = fieldsForCompare(a, b);
   let changed = 0;
-  const rows = state.fields.map((field) => {
+  const rows = compareFields.map((field) => {
     const fa = a.fields?.[field.key];
     const fb = b.fields?.[field.key];
     const av = fa?.value ?? '';
@@ -838,81 +873,170 @@ function closeCompare() {
 
 /* ---------- 原文定位 ---------- */
 
-let textModalToken = 0;
+/* ---------- 风险审查 / 对话 ---------- */
 
-function closeTextModal() {
-  textModalToken += 1; // 作废进行中的请求，避免关闭后旧响应仍覆盖弹窗
-  $('#textModal').hidden = true;
-  $('#pageText').textContent = '';
-  $('#textMeta').textContent = '';
+let reviewToken = 0;
+let reviewAbort = null;
+const REVIEW_ERR_LABEL = {
+  invalid_party: '审查立场无效，请选择甲方或乙方',
+  invalid_text: '合同文本无效',
+  invalid_history: '对话上下文格式有误，请重新打开审查',
+  document_not_found: '文档不存在，可能已被删除',
+  empty_document: '文档内容为空，无法审查',
+  review_failed: '审查失败，请稍后重试'
+};
+
+function renderReviewMarkdown(text) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  let inList = false;
+  const closeList = () => { if (inList) { out.push('</ul>'); inList = false; } };
+  lines.forEach((raw) => {
+    const line = raw.trimEnd();
+    if (!line.trim()) { closeList(); out.push('<div class="rv-space"></div>'); return; }
+    let html = esc(line);
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    const heading = html.match(/^(#{1,4})\s+(.*)$/);
+    if (heading) { closeList(); out.push(`<div class="rv-h rv-h${heading[1].length}">${heading[2]}</div>`); return; }
+    const bullet = html.match(/^\s*[-*]\s+(.*)$/);
+    const numbered = html.match(/^\s*\d+[.、]\s*(.*)$/);
+    if (bullet || numbered) {
+      if (!inList) { out.push('<ul class="rv-list">'); inList = true; }
+      out.push(`<li>${bullet ? bullet[1] : numbered[1]}</li>`);
+      return;
+    }
+    closeList();
+    out.push(`<div class="rv-p">${html}</div>`);
+  });
+  closeList();
+  return out.join('');
 }
 
-function isValidOffset(text, start, end) {
-  return Number.isInteger(start) && Number.isInteger(end)
-    && start >= 0 && end >= start && end <= text.length;
-}
-
-function renderHighlightedText(text, start, end) {
-  if (!isValidOffset(text, start, end)) return esc(text);
-  return `${esc(text.slice(0, start))}<mark class="quote-hit">${esc(text.slice(start, end))}</mark>${esc(text.slice(end))}`;
-}
-
-function findQuoteRange(text, quote) {
-  const target = (quote || '').trim().replace(/^[“”"']+|[“”"']+$/g, '');
-  if (!target) return null;
-  const index = text.indexOf(target);
-  if (index >= 0) return { start: index, end: index + target.length };
-  const parts = target.split(/\s+/).filter(Boolean);
-  if (parts.length < 2) return null;
-  const pattern = parts.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+');
-  const match = new RegExp(pattern).exec(text);
-  return match ? { start: match.index, end: match.index + match[0].length } : null;
-}
-
-async function openSourceModal(page, offsetStart, offsetEnd, quote) {
-  const doc = state.currentDoc;
-  if (!doc || !doc.id || !Number.isInteger(page)) {
-    toast('无法定位到原文页面', 'err');
+function renderReviewThread() {
+  const node = $('#reviewThread');
+  if (!node) return;
+  if (!state.reviewThread.length) {
+    node.innerHTML = '<div class="review-empty">先确认立场，然后提问；缺省问题将进行整体风险审查。</div>';
     return;
   }
-  const token = ++textModalToken;
-  try {
-    const data = await api(`/api/documents/${doc.id}/text?page=${page}`);
-    if (token !== textModalToken) return; // 已关闭或切到别的字段，丢弃过期响应
-    $('#textModalTitle').textContent = `${doc.filename} · 第 ${data.page} 页`;
-    let start = offsetStart;
-    let end = offsetEnd;
-    let meta = '';
-    if (isValidOffset(data.text, start, end)) {
-      meta = `高亮区间 ${start}–${end}`;
-    } else {
-      const fallback = findQuoteRange(data.text, quote);
-      if (fallback) {
-        start = fallback.start;
-        end = fallback.end;
-        meta = '已按引用定位';
-      } else {
-        meta = `第 ${data.page} 页，未找到引用位置`;
-      }
+  node.innerHTML = state.reviewThread.map((turn) => {
+    const q = `<div class="rv-msg rv-user"><div class="rv-role">我</div><div class="rv-bubble">${esc(turn.question || '整体风险审查')}</div></div>`;
+    let a = '<div class="rv-msg rv-loading"><div class="rv-role">审查助手</div><div class="rv-bubble">审查中…</div></div>';
+    if (turn.answer !== undefined && turn.answer !== null) {
+      a = `<div class="rv-msg rv-ai"><div class="rv-role">审查助手${turn.party ? ' · ' + esc(turn.party) : ''}</div>
+        <div class="rv-bubble">${renderReviewMarkdown(turn.answer)}
+        ${turn.truncated ? '<div class="rv-truncated">正文已截断，建议分段发送以获得完整审查。</div>' : ''}
+        </div></div>`;
+    } else if (turn.error) {
+      a = `<div class="rv-msg rv-err"><div class="rv-role">审查助手</div><div class="rv-bubble">${esc(turn.error)}</div></div>`;
     }
-    $('#textMeta').textContent = meta;
-    $('#pageText').innerHTML = renderHighlightedText(data.text, start, end);
-    $('#textModal').hidden = false;
-    const hit = $('#pageText mark.quote-hit');
-    if (hit) hit.scrollIntoView({ block: 'center' });
-  } catch (error) {
-    if (token !== textModalToken) return; // 过期请求的错误也不提示
-    $('#textMeta').textContent = '原文加载失败';
-    $('#pageText').textContent = '';
-    toast(error.message, 'err');
+    return q + a;
+  }).join('');
+  node.scrollTop = node.scrollHeight;
+}
+
+function resetReviewSendBtn() {
+  const sendBtn = $('#reviewSend');
+  if (sendBtn) {
+    sendBtn.disabled = false;
+    sendBtn.textContent = '发送';
   }
 }
 
-function openSourceFromButton(button) {
-  const page = Number(button.dataset.page);
-  const start = button.dataset.start === '' ? null : Number(button.dataset.start);
-  const end = button.dataset.end === '' ? null : Number(button.dataset.end);
-  openSourceModal(page, start, end, button.dataset.quote || '');
+function openReviewModal(doc) {
+  reviewToken += 1;
+  if (reviewAbort) {
+    reviewAbort.abort();
+    reviewAbort = null;
+  }
+  state.reviewBusy = false;
+  resetReviewSendBtn();
+  state.reviewThread = [];
+  const hint = $('#reviewDocHint');
+  if (hint) hint.textContent = doc?.id ? `将对《${doc.filename || '当前文档'}》进行审查` : '请先选择一份文档再进行风险审查';
+  $('#reviewQuestion').value = '';
+  hideNotice('#reviewNotice');
+  renderReviewThread();
+  $('#reviewModal').hidden = false;
+  setTimeout(() => $('#reviewQuestion')?.focus(), 0);
+}
+
+function closeReviewModal() {
+  reviewToken += 1; // 作废并中止进行中的审查请求
+  if (reviewAbort) {
+    reviewAbort.abort();
+    reviewAbort = null;
+  }
+  state.reviewBusy = false;
+  resetReviewSendBtn();
+  $('#reviewModal').hidden = true;
+}
+
+async function sendReviewRequest() {
+  if (state.reviewBusy) return;
+  const input = $('#reviewQuestion');
+  const question = (input?.value || '').trim();
+  const party = $('#reviewParty')?.value || '甲方';
+  const doc = state.currentDoc;
+  if (!doc?.id) {
+    showNotice('#reviewNotice', 'err', '请先选择一份文档再进行风险审查');
+    return;
+  }
+
+  const turn = { question, party, answer: undefined };
+  state.reviewThread.push(turn);
+  renderReviewThread();
+  if (input) input.value = '';
+  hideNotice('#reviewNotice');
+
+  const history = state.reviewThread
+    .slice(0, -1)
+    .filter((item) => item.answer !== undefined && item.answer !== null)
+    .flatMap((item) => [
+      { role: 'user', content: item.question || '整体风险审查' },
+      { role: 'assistant', content: String(item.answer).replace(/<[^>]+>/g, '').slice(0, 4000) }
+    ]);
+
+  const body = { documentId: doc.id, party };
+  if (question) body.question = question;
+  if (history.length) body.history = history;
+  const model = $('#extractModel')?.value;
+  if (model) body.model = model;
+
+  const token = ++reviewToken;
+  const controller = new AbortController();
+  reviewAbort = controller;
+  state.reviewBusy = true;
+  const sendBtn = $('#reviewSend');
+  if (sendBtn) {
+    sendBtn.disabled = true;
+    sendBtn.textContent = '审查中';
+  }
+
+  try {
+    const data = await api('/api/review', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    if (token !== reviewToken) return;
+    turn.answer = data.answer ?? '';
+    turn.party = data.party ?? party;
+    turn.truncated = Boolean(data.truncated);
+    turn.modelUsed = data.modelUsed;
+  } catch (error) {
+    if (token !== reviewToken) return;
+    const code = error?.code;
+    turn.error = REVIEW_ERR_LABEL[code] || error.message;
+  } finally {
+    if (token === reviewToken) {
+      reviewAbort = null;
+      state.reviewBusy = false;
+      resetReviewSendBtn();
+      renderReviewThread();
+    }
+  }
 }
 
 async function rerunExtraction(documentId) {
@@ -1376,7 +1500,7 @@ async function loadSettings() {
     const templateRows = state.templates.map((tpl) => `
       <div class="settings-row">
         <span>${esc(tpl.name)}
-          <span class="value">v${tpl.version} · ${tpl.fields.length} 字段${tpl.builtin ? ' · 内置' : ''}</span>
+          <span class="value">v${tpl.version} · ${Array.isArray(tpl.fields) ? tpl.fields.length : 0} 字段${tpl.builtin ? ' · 内置' : ''}</span>
         </span>
         <span class="row-actions">
           <button class="button small" data-template-edit="${esc(tpl.id)}" type="button">编辑</button>

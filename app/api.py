@@ -382,11 +382,7 @@ async def review_extraction(request: Request, extraction_id: str):
         extraction["fields"][key] = {
             "label": labels[key],
             "value": text,
-            "quote": previous.get("quote") or "",
             "page": previous.get("page"),
-            "offsetStart": previous.get("offsetStart"),
-            "offsetEnd": previous.get("offsetEnd"),
-            "verified": True,
             "reviewed": True,
         }
         corrections[key] = text
@@ -456,15 +452,15 @@ async def run_review(request: Request):
 
 
 def _export_rows(document: dict[str, Any], extraction: dict[str, Any]) -> list[list[Any]]:
-    rows: list[list[Any]] = [["字段", "取值", "页码", "原文引用", "人工复核"]]
+    rows: list[list[Any]] = [["字段", "取值", "页码", "人工复核"]]
     for spec in _extraction_fields(extraction):
         key, label = spec["key"], spec["label"]
         cell = extraction["fields"].get(key)
         if not cell:
-            rows.append([label, "", "", "", ""])
+            rows.append([label, "", "", ""])
             continue
         rows.append([label, cell.get("value", ""), cell.get("page") or "",
-                     cell.get("quote", ""), "是" if cell.get("reviewed") else ""])
+                     "是" if cell.get("reviewed") else ""])
     return rows
 
 
@@ -485,7 +481,7 @@ async def export_extraction(extraction_id: str, format: str = "xlsx"):
     sheet.title = "抽取结果"
     for row in _export_rows(document, extraction):
         sheet.append(row)
-    widths = [18, 52, 8, 72, 10]
+    widths = [18, 52, 8, 10]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[chr(64 + index)].width = width
     buffer = io.BytesIO()
