@@ -90,10 +90,12 @@ def _chunk_markdown(
         heading_seen[label] = n
         source = f"{rel}#{label}" + (f"({n})" if n > 1 else "")
         prefix = f"{title} {heading}".strip()
-        # 前缀（文件名+章节标题）也占字符预算：先从正文里扣掉前缀长度再截断，
-        # 避免拼接后被 [:max_chars] 硬砍、把正文末尾条文切断。
-        body_budget = max_chars - len(prefix) - 1
-        body = body[:body_budget] if body_budget > 0 else ""
+        # 前缀（文件名+章节标题）也占字符预算：先限制前缀最多占 1/3，
+        # 再从正文预算里扣掉前缀长度，确保正文不会被挤空、条文不被切断。
+        if len(prefix) > max_chars // 3:
+            prefix = prefix[: max_chars // 3]
+        body_budget = max(max_chars - len(prefix) - 1, 1)
+        body = body[:body_budget]
         chunks.append({
             "source": source,
             "content": f"{prefix}\n{body}".strip()[:max_chars],

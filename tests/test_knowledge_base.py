@@ -80,6 +80,25 @@ class KnowledgeBaseTest(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all("source" in row and "content" in row for row in rows))
 
+    def test_long_heading_does_not_empty_body(self) -> None:
+        """超长标题/文件名不得把正文挤空（回归机器人 high bug）。"""
+        text = (
+            "# 文档标题\n\n"
+            "## " + "长章节标题" * 300 + "\n"
+            + "发包人应在收到竣工验收报告后28天内组织验收并支付款项。" * 20 + "\n"
+        )
+        chunks = kb._chunk_markdown(
+            text,
+            "knowledge_base/templates/建设工程出示合同示范文本.md",
+            "template",
+            "建设工程",
+            max_chars=300,
+        )
+        self.assertTrue(chunks)
+        for c in chunks:
+            self.assertIn("28天", c["content"])
+            self.assertLessEqual(len(c["content"]), 300)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
