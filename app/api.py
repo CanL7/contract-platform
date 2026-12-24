@@ -26,7 +26,8 @@ from . import rules as rule_engine
 from . import store
 from . import templates
 from .config import (BASE, CONFIG, EXPORT_DIR, UPLOAD_DIR, model_list,
-                     provider_key, save_settings, settings)
+                     provider_key, save_settings, settings,
+                     ollama_installed_models, local_model_name)
 from .errors import PlatformError
 from .fields import FIELD_HINTS, FIELD_LABELS
 from .parsers import parse_document
@@ -159,6 +160,8 @@ async def get_settings():
         "defaultModel": CONFIG["defaultModel"],
         "fallbackModel": CONFIG.get("fallbackModel"),
         "hasSavedSettings": bool(settings()),
+        "ollamaModels": ollama_installed_models(),
+        "localModel": local_model_name(),
     }
 
 
@@ -172,6 +175,16 @@ async def set_provider_key(request: Request):
     key = str(body.get("apiKey") or "").strip()
     save_settings({"providers": {name: {"apiKey": key}}})
     return {"ok": True, "provider": name, "configured": bool(key)}
+
+
+@app.post("/api/settings/local-model")
+async def set_local_model(request: Request):
+    body = await read_json(request)
+    name = str(body.get("model") or "").strip()
+    if not name:
+        raise PlatformError(400, "invalid_model", "本地模型名不能为空")
+    save_settings({"localModel": name})
+    return {"ok": True, "localModel": name}
 
 
 @app.get("/api/documents")
@@ -349,8 +362,10 @@ async def get_job(job_id: str):
 
 
 @app.post("/api/jobs/{job_id}/retry")
-async def retry_job(job_id: str):
-    job = queue.retry_job(job_id)
+async def retry_job(job_id: str, request: Request):
+    body = await read_json(request)
+    model = str(body.get("model") or "").strip() or None
+    job = queue.retry_job(job_id, model)
     if not job:
         raise PlatformError(409, "job_not_retryable", "只有失败的任务可以重试")
     return {"ok": True, "job": job}

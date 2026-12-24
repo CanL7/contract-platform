@@ -373,6 +373,7 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
 .job-status.succeeded { color: var(--ok); }
 .job-status.failed { color: var(--seal); }
 .job-status.cancelled { color: var(--ink-faint); text-decoration: line-through; }
+.job-model { font-family: var(--num); letter-spacing: 0.02em; color: var(--ink-faint); font-size: 0.9em; white-space: nowrap; }
 .job-error { margin-top: 4px; color: var(--seal); font-size: 11px; line-height: 1.5; word-break: break-all; }
 .job-btn {
   margin-top: 5px;

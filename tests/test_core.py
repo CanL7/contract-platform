@@ -362,9 +362,10 @@ def test_jobs() -> None:
                   and "临时故障" in jobs[failed_id]["error"])
             check("已取消不执行", jobs[cancelled_id]["status"] == "cancelled")
 
-            retried = client.post(f"/api/jobs/{failed_id}/retry")
+            retried = client.post(f"/api/jobs/{failed_id}/retry", json={"model": "deepseek-v4-pro"})
             check("失败任务重试", retried.status_code == 200
                   and retried.json()["job"]["status"] == "queued")
+            check("重试换模型生效", retried.json()["job"]["model"] == "deepseek-v4-pro")
             queue.drain_once()
             jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
             check("重试后成功", jobs[failed_id]["status"] == "succeeded")
@@ -396,6 +397,28 @@ def test_jobs() -> None:
             jobs = {job["id"]: job for job in client.get("/api/jobs").json()["jobs"]}
             check("写库失败可重试", jobs[extra_job["id"]]["status"] == "failed"
                   and "写库故障" in jobs[extra_job["id"]]["error"])
+
+
+def test_ollama_model() -> None:
+    from app import config as config_mod
+    from app.llm import strip_thinking
+
+    # 优雅降级：Ollama 未启动时返回空列表，不抛异常
+    with patch("urllib.request.urlopen", side_effect=OSError("connection refused")):
+        check("Ollama 未启动优雅降级", config_mod.ollama_installed_models() == [])
+
+    # 正常返回时解析模型名
+    fake = __import__("io").BytesIO('{"models": [{"name": "qwen3:8b"}, {"name": "qwen3.5:4b"}]}'.encode())
+    with patch("urllib.request.urlopen", return_value=fake):
+        check("读取已装模型", config_mod.ollama_installed_models() == ["qwen3:8b", "qwen3.5:4b"])
+
+    # 默认本地模型名应来自 config.json，且不再是私有别名
+    check("默认本地模型为标准名", config_mod.local_model_name() == "qwen3:8b")
+
+    # thinking 标签清洗
+    check("清洗 think 标签",
+          strip_thinking("<think>推理过程</think>{\"fields\": []}") == '{"fields": []}')
+    check("无 think 标签原样返回", strip_thinking("{\"fields\": []}") == '{"fields": []}')
 
 
 def test_deploy_files() -> None:
@@ -499,6 +522,7 @@ def main() -> int:
         test_review_api()
         test_extraction_history()
         test_jobs()
+        test_ollama_model()
         test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)

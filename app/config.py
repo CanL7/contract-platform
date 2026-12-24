@@ -90,6 +90,29 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
     return current
 
 
+def ollama_installed_models() -> list[str]:
+    """读取本机 Ollama 已安装模型名列表；Ollama 未启动或请求失败时优雅降级为空列表。"""
+    import urllib.request
+
+    base = CONFIG.get("providers", {}).get("ollama", {}).get("baseUrl", "")
+    # baseUrl 形如 http://127.0.0.1:11434/v1，剥掉 /v1 得到原生 API 根路径
+    root = re.sub(r"/v1/?$", "", base.rstrip("/"))
+    try:
+        with urllib.request.urlopen(f"{root}/api/tags", timeout=2) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return [item.get("name", "") for item in payload.get("models", []) if item.get("name")]
+    except Exception:  # noqa: BLE001 - Ollama 未启动属于正常情况，不报错
+        return []
+
+
+def local_model_name() -> str:
+    """返回用户在设置页选定的本地模型名，未设置时回退到 config.json 默认值。"""
+    saved = settings().get("localModel")
+    if saved:
+        return str(saved)
+    return CONFIG["models"]["local-qwen"]["model"]
+
+
 def provider_key(provider: dict[str, Any]) -> tuple[str, str]:
     """返回 (key, 来源)。设置文件优先，其次环境变量/`.env`。"""
     override = settings().get("providers", {}).get(provider["name"], {}).get("apiKey")
@@ -140,6 +163,9 @@ def resolve_model(requested: str | None) -> ModelChoice:
         if provider.get("requiresKey") and not key:
             missing.append(candidate)
             continue
+        # 本地模型：尊重用户在设置页选定的模型名，避免覆盖全局配置
+        if provider.get("name") == "ollama":
+            model = {**model, "model": local_model_name()}
         return ModelChoice(candidate, model, provider, key, alias, candidate != alias)
 
     raise PlatformError(

@@ -26,7 +26,7 @@
     },
     "local-qwen": {
       "provider": "ollama",
-      "model": "qwen3:8b-8k",
+      "model": "qwen3:8b",
       "label": "本地 Qwen3-8B"
     }
   },
