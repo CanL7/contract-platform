@@ -106,10 +106,10 @@ def ollama_installed_models() -> list[str]:
 
 
 def local_model_name() -> str:
-    """返回用户在设置页选定的本地模型名，未设置时回退到 config.json 默认值。"""
+    """返回用户在设置页选定的本地模型名，未设置或类型非法时回退到 config.json 默认值。"""
     saved = settings().get("localModel")
-    if saved:
-        return str(saved)
+    if isinstance(saved, str) and saved.strip():
+        return saved.strip()
     return CONFIG["models"]["local-qwen"]["model"]
 
 

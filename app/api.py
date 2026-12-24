@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import io
 import json
+import re
 import threading
 import uuid
 from contextlib import asynccontextmanager
@@ -63,6 +64,20 @@ async def platform_error_handler(_request: Request, exc: PlatformError):
 
 
 async def read_json(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise PlatformError(400, "invalid_json", "请求体必须是 UTF-8 编码的 JSON")
+    if not isinstance(body, dict):
+        raise PlatformError(400, "invalid_json", "请求体必须是 JSON 对象")
+    return body
+
+
+async def read_json_optional(request: Request) -> dict[str, Any]:
+    """解析 JSON 请求体；body 为空或未提供时返回空字典（兼容不带 body 的旧调用方式）。"""
+    raw = await request.body()
+    if not raw:
+        return {}
     try:
         body = await request.json()
     except Exception:
@@ -180,9 +195,17 @@ async def set_provider_key(request: Request):
 @app.post("/api/settings/local-model")
 async def set_local_model(request: Request):
     body = await read_json(request)
-    name = str(body.get("model") or "").strip()
+    raw = body.get("model")
+    if not isinstance(raw, str):
+        raise PlatformError(400, "invalid_model", "模型名必须是字符串")
+    name = raw.strip()
     if not name:
         raise PlatformError(400, "invalid_model", "本地模型名不能为空")
+    if len(name) > 128 or "\x00" in name:
+        raise PlatformError(400, "invalid_model", "模型名长度或内容非法")
+    # 仅允许 Ollama 模型名的合法字符：字母、数字、冒号、点、下划线、连字符
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", name):
+        raise PlatformError(400, "invalid_model", "模型名格式非法")
     save_settings({"localModel": name})
     return {"ok": True, "localModel": name}
 
@@ -363,8 +386,11 @@ async def get_job(job_id: str):
 
 @app.post("/api/jobs/{job_id}/retry")
 async def retry_job(job_id: str, request: Request):
-    body = await read_json(request)
-    model = str(body.get("model") or "").strip() or None
+    body = await read_json_optional(request)
+    model = body.get("model")
+    if model is not None and not isinstance(model, str):
+        raise PlatformError(400, "invalid_model", "模型名必须是字符串")
+    model = str(model).strip() if model else None
     job = queue.retry_job(job_id, model)
     if not job:
         raise PlatformError(409, "job_not_retryable", "只有失败的任务可以重试")

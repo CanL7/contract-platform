@@ -420,6 +420,34 @@ def test_ollama_model() -> None:
           strip_thinking("<think>推理过程</think>{\"fields\": []}") == '{"fields": []}')
     check("无 think 标签原样返回", strip_thinking("{\"fields\": []}") == '{"fields": []}')
 
+    # 本地模型名类型校验：非字符串（如数字）应回退默认值，而非 str() 转错
+    with patch("app.config.settings", return_value={"localModel": 123}):
+        check("非字符串模型名回退默认", config_mod.local_model_name() == "qwen3:8b")
+    with patch("app.config.settings", return_value={"localModel": "  qwen3.5:4b  "}):
+        check("模型名去空白", config_mod.local_model_name() == "qwen3.5:4b")
+
+
+def test_local_model_api() -> None:
+    from fastapi.testclient import TestClient as TC
+    client = TC(app)
+
+    # 问题1：非法模型名应返回 400
+    resp = client.post("/api/settings/local-model", json={"model": "/../../etc/passwd"})
+    # 超长或含空字符应被拒绝
+    resp_long = client.post("/api/settings/local-model", json={"model": "a" * 300})
+    check("非法模型名被拒", resp.status_code == 400)
+    check("超长模型名被拒", resp_long.status_code == 400)
+
+    # 正常模型名可保存
+    ok = client.post("/api/settings/local-model", json={"model": "qwen3:8b"})
+    check("正常模型名保存", ok.status_code == 200 and ok.json()["localModel"] == "qwen3:8b")
+
+    # 问题4：retry 接口空 body 兼容（不带 body 应不报 invalid_json，而是返回 409 或正常）
+    # 用一个不存在的 job id，验证空 body 不会抛 invalid_json（而是走到 job_not_retryable）
+    resp_empty = client.post("/api/jobs/nonexistent/retry")
+    check("retry 空 body 兼容", resp_empty.status_code == 409
+          and resp_empty.json()["error"]["code"] == "job_not_retryable")
+
 
 def test_deploy_files() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text("utf-8")
@@ -523,6 +551,7 @@ def main() -> int:
         test_extraction_history()
         test_jobs()
         test_ollama_model()
+        test_local_model_api()
         test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)

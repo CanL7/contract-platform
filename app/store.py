@@ -662,15 +662,11 @@ def retry_job(job_id: str, model: str | None = None) -> dict[str, Any] | None:
         if not row or row["status"] != "failed":
             connection.rollback()
             return None
-        if model:
-            connection.execute(
-                "UPDATE jobs SET model = ? WHERE id = ?",
-                (model, job_id),
-            )
+        # 状态与模型在一条 UPDATE 中一并更新，避免中途崩溃导致状态不一致
         connection.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, extraction_id = NULL,"
-            " started_at = NULL, finished_at = NULL WHERE id = ?",
-            (job_id,),
+            "UPDATE jobs SET model = COALESCE(?, model), status = 'queued', error = NULL,"
+            " extraction_id = NULL, started_at = NULL, finished_at = NULL WHERE id = ?",
+            (model or None, job_id),
         )
         connection.commit()
     return get_job(job_id)

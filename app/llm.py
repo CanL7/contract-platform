@@ -10,6 +10,8 @@ from .config import ModelChoice
 
 # Ollama 的 OpenAI 兼容层支持通过 extra_body 透传原生参数。
 # Qwen3 默认会输出 <think> 推理片段，既浪费上下文又易截断抽取结果，这里一并关闭并放宽上下文。
+# 上下文长度：单块合同文本（chunkChars）+ system 提示词需要留足余量，8k token 可覆盖默认分块，
+# 且远小于 qwen3:8b 的 40k 原生上下文，避免额外内存开销。若后续调整 chunkChars，需同步评估此值。
 _OLLAMA_NUM_CTX = 8192
 
 _THINK_TAG = re.compile(r"<think>.*?</think>", re.DOTALL)
