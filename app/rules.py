@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from rank_bm25 import BM25Okapi
+from rank_bm25 import BM25Plus
 
 from . import store
 from .errors import PlatformError
-from .fields import FIELD_LABELS
+from .fields import FIELD_KEYWORDS, FIELD_LABELS
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
 
@@ -303,6 +303,39 @@ def split_candidates(text: str, source: dict[str, Any] | None = None,
         }
 
 
+def _custom_field_labels() -> dict[str, set[str]]:
+    """按字段 key 收集模板里的自定义标签，供规则检索词扩展使用。"""
+    labels: dict[str, set[str]] = {}
+    for template in store.list_templates():
+        for field in template.get("fields") or []:
+            key, label = field.get("key"), field.get("label")
+            if key and label and label != FIELD_LABELS.get(key):
+                labels.setdefault(key, set()).add(str(label))
+    return labels
+
+
+# 主体/标题类词几乎出现在每条合同条款里，检索区分度低，单独降权
+_GENERIC_FIELDS = {"party_a", "party_b", "contract_title"}
+
+
+def _rule_terms(rule: dict[str, Any], custom_labels: dict[str, set[str]]) -> tuple[list[str], set[str], set[str]]:
+    """返回规则的检索语料、条款关键词集合与主体关键词集合。"""
+    terms = tokenize(f"{rule['title']} {rule['content']}")
+    strong: set[str] = set()
+    generic: set[str] = set()
+    for key in rule.get("fields") or []:
+        words = [str(word) for word in FIELD_KEYWORDS.get(key, ())]
+        if key in FIELD_LABELS:
+            words.append(FIELD_LABELS[key])
+        words.extend(custom_labels.get(key, ()))
+        target = generic if key in _GENERIC_FIELDS else strong
+        for word in words:
+            term_list = tokenize(word)
+            target.update(term_list)
+            terms.extend(term_list)
+    return terms, strong, generic
+
+
 def search(text: str, scope: str | None = None, fields: list[str] | None = None,
            limit: int = 8) -> list[dict[str, Any]]:
     pool = [rule for rule in store.list_rules(scope=scope, status="active")]
@@ -310,14 +343,26 @@ def search(text: str, scope: str | None = None, fields: list[str] | None = None,
         return []
     query = tokenize(text)
     if not query:
-        return pool[:limit]
+        return []
 
-    corpus = [tokenize(f"{rule['title']} {rule['content']}") for rule in pool]
-    scores = BM25Okapi(corpus).get_scores(query)
+    query_set = set(query)
+    custom_labels = _custom_field_labels()
+    indexed = [(rule, *_rule_terms(rule, custom_labels)) for rule in pool]
+    corpus = [terms for _rule, terms, _strong, _generic in indexed]
+    # BM25Plus 带 delta 平滑：小规则库下 IDF 不会退化，分数保留长度与词频区分度
+    bm25 = BM25Plus(corpus, delta=1.0)
+    scores = bm25.get_scores(query)
     field_set = set(fields or [])
     ranked = []
-    for rule, score in zip(pool, scores):
+    for (rule, terms, strong, generic), score in zip(indexed, scores):
+        # 无实质词命中则直接过滤无关规则；条款关键词为强信号，主体词降权
+        if not (query_set & set(terms)):
+            continue
+        keyword_hits = len(query_set & strong)
+        generic_hits = len(query_set & generic)
         bonus = 0.6 if field_set & set(rule.get("fields") or []) else 0.0
-        ranked.append((float(score) + bonus + int(rule.get("priority") or 50) / 1000, rule))
+        weighted = (float(score) + keyword_hits * 1.5 + generic_hits * 0.5
+                    + bonus + int(rule.get("priority") or 50) / 1000)
+        ranked.append((weighted, rule))
     ranked.sort(key=lambda item: item[0], reverse=True)
     return [{**rule, "score": round(score, 3)} for score, rule in ranked[:limit]]
