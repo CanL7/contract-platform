@@ -343,6 +343,14 @@ def test_search_precision() -> None:
               bool(breach_hits) and breach_hits[0]["id"] == breach["id"],
               str([(h["title"], h["score"]) for h in breach_hits]))
 
+        # 关键词与查询统一 bigram 粒度，强关键词命中加权确实生效
+        amount = next(r for r in store.list_rules(status="active") if r["title"] == "金额照抄原文")
+        terms, strong, _generic = rules._rule_terms(amount, rules._custom_field_labels())
+        query_set = set(rules.tokenize("合同总价为人民币2346500元"))
+        check("关键词与查询粒度一致（bigram）", strong <= set(terms))
+        check("金额关键词命中加权生效", len(query_set & strong) >= 2,
+              str(sorted(query_set & strong)))
+
         check("完全无关文本返回空列表", rules.search("今天天气不错") == [],
               str([(h["title"], h["score"]) for h in rules.search("今天天气不错")]))
         check("空文本返回空列表", rules.search("   ") == [])

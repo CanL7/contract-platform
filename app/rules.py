@@ -330,6 +330,7 @@ def _rule_terms(rule: dict[str, Any], custom_labels: dict[str, set[str]]) -> tup
         words.extend(custom_labels.get(key, ()))
         target = generic if key in _GENERIC_FIELDS else strong
         for word in words:
+            # 关键词与正文/查询统一使用 tokenize 的 bigram 粒度，保证 query_set & strong 可命中
             term_list = tokenize(word)
             target.update(term_list)
             terms.extend(term_list)
