@@ -101,8 +101,8 @@ def enqueue(document_ids: list[str], model: str | None,
     return store.create_jobs(document_ids, model, scope, template_id)
 
 
-def retry_job(job_id: str) -> dict[str, Any] | None:
-    return store.retry_job(job_id)
+def retry_job(job_id: str, model: str | None = None) -> dict[str, Any] | None:
+    return store.retry_job(job_id, model)
 
 
 def cancel_job(job_id: str) -> dict[str, Any] | None:

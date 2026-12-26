@@ -603,6 +603,7 @@ function renderQueue() {
       <div class="job-main">
         <span class="job-name">${esc(job.documentName)}</span>
         <span class="job-status ${esc(job.status)}">${statusLabel[job.status] || esc(job.status)}</span>
+        ${job.model ? `<span class="job-model">${esc(job.model)}</span>` : ''}
       </div>
       ${job.error ? `<div class="job-error">${esc(job.error)}</div>` : ''}
       ${actions}
@@ -679,7 +680,14 @@ async function clearFinishedJobs() {
 
 async function jobAction(action, jobId) {
   try {
-    if (action === 'retry') await api(`/api/jobs/${jobId}/retry`, { method: 'POST' });
+    if (action === 'retry') {
+      const model = $('#extractModel')?.value || null;
+      await api(`/api/jobs/${jobId}/retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model }),
+      });
+    }
     if (action === 'cancel') await api(`/api/jobs/${jobId}/cancel`, { method: 'POST' });
     toast(action === 'retry' ? '已重新排队' : '已取消');
     await loadJobs();
@@ -1802,6 +1810,23 @@ async function loadSettings() {
         </span>
       </div>`).join('');
 
+    const installed = data.ollamaModels || [];
+    const currentLocal = data.localModel || '';
+    const localOptions = installed.length
+      ? installed.map((name) => `<option value="${esc(name)}"${name === currentLocal ? ' selected' : ''}>${esc(name)}</option>`).join('')
+      : '';
+    const localModelBlock = `
+      <section class="settings-block wide">
+        <h2>本地模型</h2>
+        <div class="base">已安装的 Ollama 模型${installed.length ? '' : '（未检测到，请先启动 Ollama 或手动填写模型名）'}。</div>
+        <div class="row">
+          <input class="text" id="localModelInput" list="ollamaModelList"
+                 placeholder="如 qwen3:8b 或 qwen3.5:4b" value="${esc(currentLocal)}" />
+          <datalist id="ollamaModelList">${localOptions}</datalist>
+          <button class="button small" id="localModelSave" type="button">保存</button>
+        </div>
+      </section>`;
+
     const templateRows = state.templates.map((tpl) => `
       <div class="settings-row">
         <span>${esc(tpl.name)}
@@ -1819,6 +1844,7 @@ async function loadSettings() {
         <div class="base">默认 ${esc(data.defaultModel)}，不可用时回退 ${esc(data.fallbackModel || '无')}</div>
         ${modelRows}
       </section>
+      ${localModelBlock}
       <section class="settings-block wide">
         <h2>字段模板</h2>
         <div class="base">上传与抽取时按所选模板生成字段，当前 ${state.templates.length} 个模板</div>
@@ -1827,6 +1853,23 @@ async function loadSettings() {
           <button class="button small" id="newTemplateBtn" type="button">新建模板</button>
         </div>
       </section>`;
+
+    $('#localModelSave')?.addEventListener('click', async () => {
+      const value = $('#localModelInput').value.trim();
+      if (!value) { showNotice('#settingsNotice', 'err', '本地模型名不能为空'); return; }
+      try {
+        await api('/api/settings/local-model', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: value })
+        });
+        showNotice('#settingsNotice', '', '本地模型已保存，重新抽取时生效');
+        await loadSettings();
+        await loadHealth();
+      } catch (error) {
+        showNotice('#settingsNotice', 'err', error.message);
+      }
+    });
 
     $('#newTemplateBtn')?.addEventListener('click', () => openTemplateModal(null));
     $('#settingsGrid').querySelectorAll('[data-template-edit]').forEach((button) => {

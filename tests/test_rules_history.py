@@ -311,6 +311,72 @@ def test_split_api() -> None:
         rules.split_candidates = original
 
 
+def test_search_precision() -> None:
+    """#56 规则检索精度：字段关键词扩展、平滑 IDF、零命中过滤。"""
+    store.init_db()
+    # scope 会兼容 general 规则；临时清空 rules 表并恢复，保证用例互不污染
+    with store.db() as connection:
+        backup = connection.execute("SELECT * FROM rules").fetchall()
+        connection.execute("DELETE FROM rules")
+    try:
+        for title, content, fields in rules.DEFAULT_RULES:
+            rules.create({
+                "title": title, "content": content, "fields": fields,
+                "scope": "general", "status": "active",
+            })
+        breach = rules.create({
+            "content": "违约金比例必须照抄原文，不得换算为金额。",
+            "fields": ["breach"], "scope": "general", "status": "active",
+        })
+
+        amount_hits = rules.search(
+            "合同总价为人民币2346500元（大写：贰佰叁拾肆万陆仟伍佰元整）")
+        check("金额条款首位命中金额规则",
+              bool(amount_hits) and amount_hits[0]["title"] == "金额照抄原文",
+              str([(h["title"], h["score"]) for h in amount_hits]))
+        check("金额条款区分度明显",
+              len(amount_hits) > 1 and amount_hits[0]["score"] - amount_hits[1]["score"] > 3.0,
+              str([(h["title"], h["score"]) for h in amount_hits]))
+
+        breach_hits = rules.search("乙方逾期交付，按日万分之五支付违约金")
+        check("违约条款首位命中违约规则",
+              bool(breach_hits) and breach_hits[0]["id"] == breach["id"],
+              str([(h["title"], h["score"]) for h in breach_hits]))
+
+        # 关键词与查询统一 bigram 粒度，强关键词命中加权确实生效
+        amount = next(r for r in store.list_rules(status="active") if r["title"] == "金额照抄原文")
+        terms, strong, _generic = rules._rule_terms(amount, rules._custom_field_labels())
+        query_set = set(rules.tokenize("合同总价为人民币2346500元"))
+        check("关键词与查询粒度一致（bigram）", strong <= set(terms))
+        check("金额关键词命中加权生效", len(query_set & strong) >= 2,
+              str(sorted(query_set & strong)))
+
+        check("完全无关文本返回空列表", rules.search("今天天气不错") == [],
+              str([(h["title"], h["score"]) for h in rules.search("今天天气不错")]))
+        check("空文本返回空列表", rules.search("   ") == [])
+
+        with TestClient(app) as client:
+            resp = client.post("/api/rules/search", json={"text": "今天天气不错"})
+            check("命中测试接口过滤无关规则",
+                  resp.status_code == 200 and resp.json()["rules"] == [], str(resp.status_code))
+            resp = client.post("/api/rules/search", json={
+                "text": "合同总价为人民币2346500元（大写：贰佰叁拾肆万陆仟伍佰元整）"})
+            rules_out = resp.json()["rules"]
+            check("命中测试接口金额规则第1",
+                  resp.status_code == 200 and bool(rules_out) and rules_out[0]["title"] == "金额照抄原文",
+                  str([(h["title"], h["score"]) for h in rules_out]))
+    finally:
+        with store.db() as connection:
+            connection.execute("DELETE FROM rules")
+            if backup:
+                columns = ", ".join(backup[0].keys())
+                marks = ", ".join("?" for _ in backup[0].keys())
+                connection.executemany(
+                    f"INSERT INTO rules ({columns}) VALUES ({marks})",
+                    [tuple(row) for row in backup],
+                )
+
+
 def cleanup() -> None:
     try:
         os.unlink(_tmp.name)
@@ -328,6 +394,7 @@ if __name__ == "__main__":
     test_stage2_api()
     test_split_candidates()
     test_split_api()
+    test_search_precision()
     cleanup()
     if failures:
         print(f"FAILED: {len(failures)} 项 - {', '.join(failures)}")

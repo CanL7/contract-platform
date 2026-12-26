@@ -655,17 +655,18 @@ def finish_job(job_id: str, status: str, extraction_id: str | None = None,
     return get_job(job_id)
 
 
-def retry_job(job_id: str) -> dict[str, Any] | None:
+def retry_job(job_id: str, model: str | None = None) -> dict[str, Any] | None:
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if not row or row["status"] != "failed":
             connection.rollback()
             return None
+        # 状态与模型在一条 UPDATE 中一并更新，避免中途崩溃导致状态不一致
         connection.execute(
-            "UPDATE jobs SET status = 'queued', error = NULL, extraction_id = NULL,"
-            " started_at = NULL, finished_at = NULL WHERE id = ?",
-            (job_id,),
+            "UPDATE jobs SET model = COALESCE(?, model), status = 'queued', error = NULL,"
+            " extraction_id = NULL, started_at = NULL, finished_at = NULL WHERE id = ?",
+            (model or None, job_id),
         )
         connection.commit()
     return get_job(job_id)
