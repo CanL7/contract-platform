@@ -11,6 +11,7 @@ from langchain_openai import ChatOpenAI
 
 from .chunking import Chunk
 from .errors import PlatformError
+from .llm import strip_thinking
 from . import templates
 
 
@@ -117,7 +118,7 @@ class Extractor:
         try:
             message = self.llm.invoke([SystemMessage(system), HumanMessage(prompt)])
             content = message.content if isinstance(message.content, str) else str(message.content)
-            payload = coerce_hit_keys(parse_json_block(content), self.fields)
+            payload = coerce_hit_keys(parse_json_block(strip_thinking(content)), self.fields)
             return self._model.model_validate(payload).fields
         except Exception as exc:
             raise PlatformError(502, "extraction_failed",
