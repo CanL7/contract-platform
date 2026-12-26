@@ -537,6 +537,91 @@ def test_deploy_files() -> None:
           _normalize_ollama_base('http://host/#frag') == 'http://host/v1#frag')
 
 
+def test_llm_retry() -> None:
+    """#5 失败重试与限流退避：429 恢复、超时有界、不可重试错误快速失败。"""
+    import httpx
+    from langchain_core.messages import AIMessage, HumanMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+    from langchain_openai import ChatOpenAI
+    from openai import APIStatusError, APITimeoutError
+
+    from app.llm import RetryingChatOpenAI, build_llm, is_retryable_error
+    from app.config import resolve_model
+
+    def status_error(code: int) -> APIStatusError:
+        response = httpx.Response(code, request=httpx.Request("POST", "https://api.example.com/v1"))
+        return APIStatusError(f"Error code: {code}", response=response, body=None)
+
+    check("429 可重试", is_retryable_error(status_error(429)))
+    check("5xx 可重试", is_retryable_error(status_error(503)))
+    check("超时可重试", is_retryable_error(APITimeoutError(request=httpx.Request("POST", "https://x"))))
+    check("400 不可重试", not is_retryable_error(status_error(400)))
+    check("401 不可重试", not is_retryable_error(status_error(401)))
+    check("404 不可重试", not is_retryable_error(status_error(404)))
+
+    def make_client() -> RetryingChatOpenAI:
+        client = RetryingChatOpenAI(model="fake", api_key="local", base_url="http://127.0.0.1:1/v1")
+        client._retry_max = 2
+        client._retry_base_seconds = 0.5
+        client._retry_max_seconds = 2.0
+        return client
+
+    sleeps: list[float] = []
+    calls = {"n": 0}
+
+    def fake_generate(self, messages, stop=None, run_manager=None, **kwargs):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise status_error(429)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage("ok"))])
+
+    client = make_client()
+    client._retry_sleep = sleeps.append
+    with patch.object(ChatOpenAI, "_generate", fake_generate):
+        result = client.invoke([HumanMessage("hi")])
+    check("模拟429自动恢复", result.content == "ok" and calls["n"] == 3, str(calls))
+    check("指数退避间隔", sleeps == [0.5, 1.0], str(sleeps))
+
+    client = make_client()
+    client._retry_sleep = sleeps.append
+    sleeps.clear()
+    calls["n"] = 0
+
+    def always_timeout(self, messages, stop=None, run_manager=None, **kwargs):
+        calls["n"] += 1
+        raise APITimeoutError(request=httpx.Request("POST", "https://x"))
+
+    with patch.object(ChatOpenAI, "_generate", always_timeout):
+        try:
+            client.invoke([HumanMessage("hi")])
+            check("超时不会无限等待", False, "预期抛出超时异常")
+        except APITimeoutError:
+            check("超时不会无限等待", calls["n"] == 3, str(calls))
+    check("退避不超过上限", sleeps == [0.5, 1.0], str(sleeps))
+
+    client = make_client()
+    calls["n"] = 0
+    sleeps.clear()
+
+    def always_unauthorized(self, messages, stop=None, run_manager=None, **kwargs):
+        calls["n"] += 1
+        raise status_error(401)
+
+    with patch.object(ChatOpenAI, "_generate", always_unauthorized):
+        try:
+            client.invoke([HumanMessage("hi")])
+            check("不可重试错误快速失败", False, "预期抛出鉴权异常")
+        except APIStatusError:
+            check("不可重试错误快速失败", calls["n"] == 1 and sleeps == [], str(calls))
+
+    built = build_llm(resolve_model("local-qwen"), 100)
+    check("build_llm 绑定重试策略",
+          isinstance(built, RetryingChatOpenAI)
+          and built._retry_max >= 0
+          and built.max_retries == 0
+          and built.root_client.timeout is not None)
+
+
 def main() -> int:
     try:
         test_rules()
@@ -552,6 +637,7 @@ def main() -> int:
         test_jobs()
         test_ollama_model()
         test_local_model_api()
+        test_llm_retry()
         test_deploy_files()
     finally:
         TEST_DB.unlink(missing_ok=True)
