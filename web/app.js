@@ -679,7 +679,8 @@ function setSidebarCollapsed(collapsed) {
   document.body.classList.toggle('sidebar-collapsed', collapsed);
   const btn = $('#sidebarToggle');
   if (btn) {
-    btn.textContent = collapsed ? '展开侧栏' : '收起侧栏';
+    btn.textContent = collapsed ? '展开' : '收起';
+    btn.title = collapsed ? '展开侧栏' : '收起侧栏';
     btn.setAttribute('aria-expanded', String(!collapsed));
   }
   storeSidebarCollapsed(collapsed);
@@ -887,9 +888,9 @@ function renderDetail(doc, extraction) {
       <div id="panelSource" class="tab-panel" role="tabpanel" aria-labelledby="tabSource" ${tab === 'source' ? '' : 'hidden'}>
         <div class="source-pane">
           <div class="source-toolbar">
-            <button class="button small" id="sourcePrev" type="button">上一页</button>
+            <button class="button small" id="sourcePrev" type="button" ${(state.sourcePage || 1) <= 1 ? 'disabled' : ''}>上一页</button>
             <span id="sourcePageInfo" class="source-page-info">第 ${state.sourcePage || 1} / ${state.sourceTotal || 0} 页</span>
-            <button class="button small" id="sourceNext" type="button">下一页</button>
+            <button class="button small" id="sourceNext" type="button" ${!state.sourceTotal || (state.sourcePage || 1) >= state.sourceTotal ? 'disabled' : ''}>下一页</button>
           </div>
           <pre id="sourceContent" class="source-content">${esc(state.sourceError || '加载中…')}</pre>
         </div>
@@ -899,6 +900,7 @@ function renderDetail(doc, extraction) {
     bindTabs();
     bindSourceControls();
     mountReviewPanel();
+    if (tab === 'source') loadSourcePage();
     return;
   }
 
@@ -989,9 +991,9 @@ function renderDetail(doc, extraction) {
     <div id="panelSource" class="tab-panel" role="tabpanel" aria-labelledby="tabSource" ${tab === 'source' ? '' : 'hidden'}>
       <div class="source-pane">
         <div class="source-toolbar">
-          <button class="button small" id="sourcePrev" type="button">上一页</button>
+          <button class="button small" id="sourcePrev" type="button" ${(state.sourcePage || 1) <= 1 ? 'disabled' : ''}>上一页</button>
           <span id="sourcePageInfo" class="source-page-info">第 ${state.sourcePage || 1} / ${state.sourceTotal || 0} 页</span>
-          <button class="button small" id="sourceNext" type="button">下一页</button>
+          <button class="button small" id="sourceNext" type="button" ${!state.sourceTotal || (state.sourcePage || 1) >= state.sourceTotal ? 'disabled' : ''}>下一页</button>
         </div>
         <pre id="sourceContent" class="source-content">${esc(state.sourceError || '加载中…')}</pre>
       </div>
@@ -1018,6 +1020,7 @@ function renderDetail(doc, extraction) {
   bindTabs();
   bindSourceControls();
   mountReviewPanel();
+  if (tab === 'source') loadSourcePage();
   pane.querySelectorAll('.version-chip').forEach((chip) => {
     chip.addEventListener('click', () => openVersion(chip.dataset.versionId));
   });
@@ -1131,35 +1134,42 @@ function closeCompare() {
 
 /* ---------- 原文定位 ---------- */
 
+let sourceToken = 0;
+
 async function loadSourcePage(page) {
   const doc = state.currentDoc;
   if (!doc?.id) return;
-  const targetPage = Number(page || state.sourcePage || 1);
+  const targetPage = Math.max(1, Number(page || state.sourcePage || 1));
+  const token = ++sourceToken;
   state.sourceDocId = doc.id;
   state.sourceLoading = true;
   state.sourceError = '';
   const info = $('#sourcePageInfo');
-  if (info) info.textContent = '加载中…';
   const content = $('#sourceContent');
+  const prev = $('#sourcePrev');
+  const next = $('#sourceNext');
+  if (info) info.textContent = '加载中…';
   if (content) content.textContent = '加载中…';
+  if (prev) prev.disabled = true;
+  if (next) next.disabled = true;
   try {
     const data = await api(`/api/documents/${doc.id}/text?page=${targetPage}`);
-    if (state.sourceDocId !== doc.id) return; // 防止切换文档后旧响应覆盖
+    if (token !== sourceToken || state.sourceDocId !== doc.id) return; // 防止切文档或连点翻页后旧响应覆盖
     state.sourcePage = data.page;
     state.sourceTotal = data.total;
     state.sourceLoading = false;
     if (info) info.textContent = `第 ${data.page} / ${data.total} 页`;
     if (content) content.textContent = data.text || '（本页无文字）';
-    const prev = $('#sourcePrev');
-    const next = $('#sourceNext');
     if (prev) prev.disabled = data.page <= 1;
     if (next) next.disabled = data.page >= data.total;
   } catch (error) {
-    if (state.sourceDocId !== doc.id) return;
+    if (token !== sourceToken || state.sourceDocId !== doc.id) return;
     state.sourceLoading = false;
     state.sourceError = error.message;
     if (info) info.textContent = '';
     if (content) content.textContent = error.message;
+    if (prev) prev.disabled = (state.sourcePage || 1) <= 1;
+    if (next) next.disabled = !state.sourceTotal || (state.sourcePage || 1) >= state.sourceTotal;
   }
 }
 
@@ -1302,6 +1312,7 @@ async function clearReviewThread() {
   if (state.reviewBusy) return;
   if (!window.confirm('确定清空当前文档的全部审查对话？')) return;
   const docId = state.currentDoc?.id;
+  const token = ++reviewToken;
   if (docId) {
     try {
       await api(`/api/documents/${docId}/reviews`, { method: 'DELETE' });
@@ -1309,6 +1320,7 @@ async function clearReviewThread() {
       toast(error.message, 'err');
       return;
     }
+    if (token !== reviewToken || state.reviewDocId !== docId) return;
   }
   state.reviewThread = [];
   hideNotice('#reviewNotice');
@@ -1379,12 +1391,14 @@ function resetReviewSession(documentId) {
   state.sourceDocId = documentId || null;
   state.sourceLoading = false;
   state.sourceError = '';
+  sourceToken += 1;
 }
 async function loadReviewHistory(documentId) {
   if (!documentId) return;
+  const token = reviewToken;
   try {
     const data = await api(`/api/documents/${documentId}/reviews`);
-    if (state.reviewDocId !== documentId) return;
+    if (token !== reviewToken || state.reviewDocId !== documentId) return;
 
     const records = data.messages || [];
     state.reviewThread = records.map((r) => ({
