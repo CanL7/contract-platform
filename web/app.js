@@ -26,6 +26,13 @@ const state = {
   reviewParty: '甲方',
   reviewDraft: '',
   detailTab: 'extract',
+  sourcePages: [],            
+  sourcePage: 1,
+  sourceTotal: 0,
+  sourceLoading: false,
+  sourceDocId: null,
+  sourceError: '',
+  sidebarCollapsed: false,
   reviewExpandedId: null
 };
 
@@ -378,6 +385,10 @@ function bindGlobal() {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') { closeModal(); closeTemplateModal(); closeHistoryModal(); closeCandidateModal(); closeCompare(); }
   });
+  $('#sidebarToggle')?.addEventListener('click', () => {
+  setSidebarCollapsed(!state.sidebarCollapsed);
+  });
+  setSidebarCollapsed(readSidebarCollapsed());
 }
 
 function showView(view) {
@@ -649,6 +660,31 @@ function setQueueCollapsed(collapsed, manual = false) {
   if (manual) state.queueManual = !collapsed;
 }
 
+function readSidebarCollapsed() {
+  try {
+    return localStorage.getItem('sidebarCollapsed') === '1';
+  } catch (_error) {
+    return false;
+  }
+}
+
+function storeSidebarCollapsed(collapsed) {
+  try {
+    localStorage.setItem('sidebarCollapsed', collapsed ? '1' : '0');
+  } catch (_error) { /* 忽略 */ }
+}
+
+function setSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = collapsed;
+  document.body.classList.toggle('sidebar-collapsed', collapsed);
+  const btn = $('#sidebarToggle');
+  if (btn) {
+    btn.textContent = collapsed ? '展开侧栏' : '收起侧栏';
+    btn.setAttribute('aria-expanded', String(!collapsed));
+  }
+  storeSidebarCollapsed(collapsed);
+}
+
 function syncRunButton() {
   const button = $('#runBtn');
   if (!button || !state.currentDoc) return;
@@ -744,6 +780,7 @@ function renderDetail(doc, extraction) {
   if (state.reviewDocId !== doc.id) {
     resetReviewSession(doc.id);
     state.reviewExpandedId = null;
+    loadReviewHistory(doc.id);
   }
   state.currentDoc = doc;
   state.extraction = extraction;
@@ -804,7 +841,7 @@ function renderDetail(doc, extraction) {
     : '';
 
   const run = runButtonState(doc.id, extraction);
-  const tab = state.detailTab === 'review' ? 'review' : 'extract';
+  const tab = ['extract', 'review', 'source'].includes(state.detailTab) ? state.detailTab : 'extract';
   const turnCount = state.reviewThread.length;
   const tabs = `
     <div class="detail-tabs" role="tablist" aria-label="详情视图">
@@ -812,6 +849,8 @@ function renderDetail(doc, extraction) {
         type="button" role="tab" aria-selected="${tab === 'extract'}" aria-controls="panelExtract">抽取结果</button>
       <button class="detail-tab ${tab === 'review' ? 'active' : ''}" id="tabReview" data-tab="review"
         type="button" role="tab" aria-selected="${tab === 'review'}" aria-controls="panelReview">风险审查${turnCount ? `<span class="tab-count">${turnCount}</span>` : ''}</button>
+      <button class="detail-tab ${tab === 'source' ? 'active' : ''}" id="tabSource" data-tab="source"
+        type="button" role="tab" aria-selected="${tab === 'source'}" aria-controls="panelSource">只读原文</button>
     </div>`;
 
   const head = `
@@ -844,10 +883,21 @@ function renderDetail(doc, extraction) {
       </div>
       <div id="panelReview" class="tab-panel" role="tabpanel" aria-labelledby="tabReview" ${tab === 'review' ? '' : 'hidden'}>
         ${reviewPanelHtml(doc)}
+      </div>
+      <div id="panelSource" class="tab-panel" role="tabpanel" aria-labelledby="tabSource" ${tab === 'source' ? '' : 'hidden'}>
+        <div class="source-pane">
+          <div class="source-toolbar">
+            <button class="button small" id="sourcePrev" type="button">上一页</button>
+            <span id="sourcePageInfo" class="source-page-info">第 ${state.sourcePage || 1} / ${state.sourceTotal || 0} 页</span>
+            <button class="button small" id="sourceNext" type="button">下一页</button>
+          </div>
+          <pre id="sourceContent" class="source-content">${esc(state.sourceError || '加载中…')}</pre>
+        </div>
       </div>`;
     $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
     $('#deleteBtn').addEventListener('click', () => removeDocument(doc.id));
     bindTabs();
+    bindSourceControls();
     mountReviewPanel();
     return;
   }
@@ -935,6 +985,16 @@ function renderDetail(doc, extraction) {
     </div>
     <div id="panelReview" class="tab-panel" role="tabpanel" aria-labelledby="tabReview" ${tab === 'review' ? '' : 'hidden'}>
       ${reviewPanelHtml(doc)}
+    </div>
+    <div id="panelSource" class="tab-panel" role="tabpanel" aria-labelledby="tabSource" ${tab === 'source' ? '' : 'hidden'}>
+      <div class="source-pane">
+        <div class="source-toolbar">
+          <button class="button small" id="sourcePrev" type="button">上一页</button>
+          <span id="sourcePageInfo" class="source-page-info">第 ${state.sourcePage || 1} / ${state.sourceTotal || 0} 页</span>
+          <button class="button small" id="sourceNext" type="button">下一页</button>
+        </div>
+        <pre id="sourceContent" class="source-content">${esc(state.sourceError || '加载中…')}</pre>
+      </div>
     </div>`;
 
   $('#runBtn').addEventListener('click', () => rerunExtraction(doc.id));
@@ -956,6 +1016,7 @@ function renderDetail(doc, extraction) {
     if (open) editor.querySelector('input')?.focus();
   });
   bindTabs();
+  bindSourceControls();
   mountReviewPanel();
   pane.querySelectorAll('.version-chip').forEach((chip) => {
     chip.addEventListener('click', () => openVersion(chip.dataset.versionId));
@@ -992,15 +1053,17 @@ function openVersion(versionId) {
 }
 
 function setDetailTab(tab) {
-  const next = tab === 'review' ? 'review' : 'extract';
+  const next = ['extract', 'review', 'source'].includes(tab) ? tab : 'extract';
   if (state.detailTab === next) return;
   state.detailTab = next;
   // 切 Tab 不重建整页：只切换面板可见性，保留当前文档的审查对话与未发送的输入
   const extractPanel = $('#panelExtract');
   const reviewPanel = $('#panelReview');
-  if (extractPanel && reviewPanel) {
+  const sourcePanel = $('#panelSource');
+  if (extractPanel && reviewPanel && sourcePanel) {
     extractPanel.hidden = next !== 'extract';
     reviewPanel.hidden = next !== 'review';
+    sourcePanel.hidden = next !== 'source';
     $$('.detail-tab').forEach((button) => {
       const active = button.dataset.tab === next;
       button.classList.toggle('active', active);
@@ -1011,6 +1074,7 @@ function setDetailTab(tab) {
       if (thread) thread.scrollTop = thread.scrollHeight;
       $('#reviewQuestion')?.focus();
     }
+    if (next === 'source') loadSourcePage();
     return;
   }
   if (state.currentDoc) renderDetail(state.currentDoc, state.extraction);
@@ -1066,6 +1130,43 @@ function closeCompare() {
 }
 
 /* ---------- 原文定位 ---------- */
+
+async function loadSourcePage(page) {
+  const doc = state.currentDoc;
+  if (!doc?.id) return;
+  const targetPage = Number(page || state.sourcePage || 1);
+  state.sourceDocId = doc.id;
+  state.sourceLoading = true;
+  state.sourceError = '';
+  const info = $('#sourcePageInfo');
+  if (info) info.textContent = '加载中…';
+  const content = $('#sourceContent');
+  if (content) content.textContent = '加载中…';
+  try {
+    const data = await api(`/api/documents/${doc.id}/text?page=${targetPage}`);
+    if (state.sourceDocId !== doc.id) return; // 防止切换文档后旧响应覆盖
+    state.sourcePage = data.page;
+    state.sourceTotal = data.total;
+    state.sourceLoading = false;
+    if (info) info.textContent = `第 ${data.page} / ${data.total} 页`;
+    if (content) content.textContent = data.text || '（本页无文字）';
+    const prev = $('#sourcePrev');
+    const next = $('#sourceNext');
+    if (prev) prev.disabled = data.page <= 1;
+    if (next) next.disabled = data.page >= data.total;
+  } catch (error) {
+    if (state.sourceDocId !== doc.id) return;
+    state.sourceLoading = false;
+    state.sourceError = error.message;
+    if (info) info.textContent = '';
+    if (content) content.textContent = error.message;
+  }
+}
+
+function bindSourceControls() {
+  $('#sourcePrev')?.addEventListener('click', () => loadSourcePage((state.sourcePage || 1) - 1));
+  $('#sourceNext')?.addEventListener('click', () => loadSourcePage((state.sourcePage || 1) + 1));
+}
 
 /* ---------- 风险审查 / 对话 ---------- */
 
@@ -1197,8 +1298,17 @@ function bindReviewPanel() {
   syncReviewControls();
 }
 
-function clearReviewThread() {
+async function clearReviewThread() {
   if (state.reviewBusy) return;
+  const docId = state.currentDoc?.id;
+  if (docId) {
+    try {
+      await api(`/api/documents/${docId}/review/messages`, { method: 'DELETE' });
+    } catch (error) {
+      toast(error.message, 'err');
+      return;
+    }
+  }
   state.reviewThread = [];
   hideNotice('#reviewNotice');
   renderReviewThread();
@@ -1262,6 +1372,45 @@ function resetReviewSession(documentId) {
   state.reviewParty = '甲方';
   state.reviewDocId = documentId || null;
   hideNotice('#reviewNotice');
+  state.sourcePages = [];
+  state.sourcePage = 1;
+  state.sourceTotal = 0;
+  state.sourceDocId = documentId || null;
+  state.sourceLoading = false;
+  state.sourceError = '';
+}
+async function loadReviewHistory(documentId) {
+  if (!documentId) return;
+  try {
+    const data = await api(`/api/documents/${documentId}/review/messages`);
+    // 防止用户在请求返回前又切到了别的文档
+    if (state.reviewDocId !== documentId) return;
+
+    const messages = data.messages || [];
+    // 按 user + assistant 配对还原成 reviewThread
+    const turns = [];
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i];
+      if (msg.role === 'user') {
+        const next = messages[i + 1];
+        const answer = (next && next.role === 'assistant') ? next.content : '';
+        turns.push({
+          question: msg.content === '整体风险审查' ? '' : msg.content,
+          party: msg.party || '甲方',
+          answer: answer
+        });
+        if (next && next.role === 'assistant') i += 1;
+      } else if (msg.role === 'assistant') {
+        turns.push({ question: '', party: msg.party || '甲方', answer: msg.content });
+      }
+    }
+    state.reviewThread = turns;
+    renderReviewThread();
+    syncReviewTabCount();
+    syncReviewClear();
+  } catch (_error) {
+    // 拉取历史失败不打断主流程
+  }
 }
 
 function stopReviewRequest() {
