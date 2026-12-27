@@ -850,7 +850,7 @@ function renderDetail(doc, extraction) {
       <button class="detail-tab ${tab === 'review' ? 'active' : ''}" id="tabReview" data-tab="review"
         type="button" role="tab" aria-selected="${tab === 'review'}" aria-controls="panelReview">风险审查${turnCount ? `<span class="tab-count">${turnCount}</span>` : ''}</button>
       <button class="detail-tab ${tab === 'source' ? 'active' : ''}" id="tabSource" data-tab="source"
-        type="button" role="tab" aria-selected="${tab === 'source'}" aria-controls="panelSource">只读原文</button>
+        type="button" role="tab" aria-selected="${tab === 'source'}" aria-controls="panelSource">原文</button>
     </div>`;
 
   const head = `
@@ -1300,10 +1300,11 @@ function bindReviewPanel() {
 
 async function clearReviewThread() {
   if (state.reviewBusy) return;
+  if (!window.confirm('确定清空当前文档的全部审查对话？')) return;
   const docId = state.currentDoc?.id;
   if (docId) {
     try {
-      await api(`/api/documents/${docId}/review/messages`, { method: 'DELETE' });
+      await api(`/api/documents/${docId}/reviews`, { method: 'DELETE' });
     } catch (error) {
       toast(error.message, 'err');
       return;
@@ -1382,29 +1383,17 @@ function resetReviewSession(documentId) {
 async function loadReviewHistory(documentId) {
   if (!documentId) return;
   try {
-    const data = await api(`/api/documents/${documentId}/review/messages`);
-    // 防止用户在请求返回前又切到了别的文档
+    const data = await api(`/api/documents/${documentId}/reviews`);
     if (state.reviewDocId !== documentId) return;
 
-    const messages = data.messages || [];
-    // 按 user + assistant 配对还原成 reviewThread
-    const turns = [];
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i];
-      if (msg.role === 'user') {
-        const next = messages[i + 1];
-        const answer = (next && next.role === 'assistant') ? next.content : '';
-        turns.push({
-          question: msg.content === '整体风险审查' ? '' : msg.content,
-          party: msg.party || '甲方',
-          answer: answer
-        });
-        if (next && next.role === 'assistant') i += 1;
-      } else if (msg.role === 'assistant') {
-        turns.push({ question: '', party: msg.party || '甲方', answer: msg.content });
-      }
-    }
-    state.reviewThread = turns;
+    const records = data.messages || [];
+    state.reviewThread = records.map((r) => ({
+      question: r.question === '整体风险审查' ? '' : r.question,
+      party: r.party || '甲方',
+      answer: r.answer || '',
+      modelUsed: r.modelUsed || undefined,
+      truncated: Boolean(r.truncated),
+    }));
     renderReviewThread();
     syncReviewTabCount();
     syncReviewClear();

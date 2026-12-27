@@ -288,6 +288,62 @@ def test_review_api() -> None:
                   client.post("/api/review", json={"documentId": "doc-nope", "party": "甲方"}).status_code == 404)
             client.delete(f"/api/documents/{uploaded['document']['id']}")
 
+def test_review_history() -> None:
+    class FakeMessage:
+        content = "【风险提示】付款条款存在逾期风险。"
+
+    class FakeLLM:
+        def invoke(self, _messages):
+            return FakeMessage()
+
+    with patch("app.review.build_llm", return_value=FakeLLM()):
+        with TestClient(app) as client:
+            with (SAMPLES / "purchase_sample.txt").open("rb") as handle:
+                uploaded = client.post(
+                    "/api/documents",
+                    files={"file": ("purchase_sample.txt", handle, "text/plain")},
+                ).json()
+            doc_id = uploaded["document"]["id"]
+
+            # 1. 发起一次风险审查，应自动落库（每轮一条）
+            resp = client.post(
+                "/api/review",
+                json={"documentId": doc_id, "party": "甲方", "question": "付款条款有哪些风险？"},
+            )
+            check("审查历史落库请求200", resp.status_code == 200, str(resp.status_code))
+
+            # 2. 查询历史记录，应能取回刚才那一轮（party/question/answer/modelUsed）
+            listed = client.get(f"/api/documents/{doc_id}/reviews")
+            check("审查历史查询200", listed.status_code == 200, str(listed.status_code))
+            messages = listed.json().get("messages", [])
+            check("审查历史有一条记录", len(messages) == 1, str(len(messages)))
+            if messages:
+                first = messages[0]
+                check("审查历史立场", first.get("party") == "甲方", str(first.get("party")))
+                check("审查历史问题", first.get("question") == "付款条款有哪些风险？",
+                      str(first.get("question")))
+                check("审查历史答案", "整体风险评估" in str(first.get("answer", ""))
+                      or "风险" in str(first.get("answer", "")), str(first.get("answer")))
+                check("审查历史模型字段", "modelUsed" in first, str(first.keys()))
+                check("审查历史截断字段", "truncated" in first, str(first.keys()))
+
+            # 3. 清空历史
+            cleared = client.delete(f"/api/documents/{doc_id}/reviews")
+            check("审查历史清空200", cleared.status_code == 200, str(cleared.status_code))
+            check("审查历史清空数量", cleared.json().get("removed") == 1,
+                  str(cleared.json().get("removed")))
+
+            # 4. 清空后再查应为空
+            after = client.get(f"/api/documents/{doc_id}/reviews").json().get("messages", [])
+            check("清空后历史为空", len(after) == 0, str(len(after)))
+
+            # 5. 删除文档时应级联清理 review_messages，不报外键错
+            client.post(
+                "/api/review",
+                json={"documentId": doc_id, "party": "乙方"},
+            )
+            deleted = client.delete(f"/api/documents/{doc_id}")
+            check("删除带审查历史文档200", deleted.status_code == 200, str(deleted.status_code))
 
 def test_extraction_history() -> None:
     with TestClient(app) as client:
@@ -548,6 +604,7 @@ def main() -> int:
         test_api()
         test_system_prompt_layering()
         test_review_api()
+        test_review_history()
         test_extraction_history()
         test_jobs()
         test_ollama_model()

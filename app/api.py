@@ -508,20 +508,26 @@ async def run_review(request: Request):
     # 文档解析（_cached_pages）与模型调用均为阻塞式同步 IO，放线程池避免卡住事件循环
     result = await run_in_threadpool(_run)
 
-    # #57：对话持久化（按文档保存）
+    #57：对话持久化（按文档保存）
     if document_id:
-        store.add_review_message(document_id, "user", question or "整体风险审查")
-        store.add_review_message(document_id, "assistant", str(result.get("answer") or ""))
+        store.add_review_message(
+            document_id,
+            party,
+            question or "整体风险审查",
+            str(result.get("answer") or ""),
+            result.get("modelUsed"),
+            bool(result.get("truncated")),
+        )
 
     return result
 
-@app.get("/api/documents/{document_id}/review/messages")
+@app.get("/api/documents/{document_id}/reviews")
 async def list_review_messages(document_id: str):
     if not store.get_document(document_id):
         raise PlatformError(404, "document_not_found", "文档不存在")
     return {"messages": store.list_review_messages(document_id)}
 
-@app.delete("/api/documents/{document_id}/review/messages")
+@app.delete("/api/documents/{document_id}/reviews")
 async def clear_review_messages(document_id: str):
     if not store.get_document(document_id):
         raise PlatformError(404, "document_not_found", "文档不存在")
