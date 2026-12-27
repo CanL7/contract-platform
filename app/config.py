@@ -174,6 +174,16 @@ def resolve_model(requested: str | None) -> ModelChoice:
     )
 
 
+def retry_policy() -> dict[str, Any]:
+    """模型调用重试策略：次数、基础间隔、退避上限、单次超时（秒）。"""
+    return {
+        "max_retries": max(0, int(CONFIG.get("llmRetryMax", 3))),
+        "base_seconds": max(0.0, float(CONFIG.get("llmRetryBaseSeconds", 1.0))),
+        "max_seconds": max(0.0, float(CONFIG.get("llmRetryMaxSeconds", 20.0))),
+        "timeout": max(1.0, float(CONFIG.get("llmTimeoutSeconds", 240))),
+    }
+
+
 def model_list() -> list[dict[str, Any]]:
     items = []
     for alias, model in CONFIG["models"].items():
