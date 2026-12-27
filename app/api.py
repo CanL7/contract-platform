@@ -410,7 +410,11 @@ async def extraction_detail(extraction_id: str):
     extraction = store.get_extraction(extraction_id)
     if not extraction:
         raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
-    return {"extraction": extraction, "reviews": store.list_reviews(extraction_id)}
+    return {
+        "extraction": extraction,
+        "reviews": store.list_reviews(extraction_id),
+        "chat": store.list_review_messages(extraction["documentId"]),
+    }
 
 
 @app.post("/api/extractions/{extraction_id}/review")
@@ -494,14 +498,41 @@ async def run_review(request: Request):
            for item in history):
         raise PlatformError(400, "invalid_history", "history 每项必须是 {role: user|assistant, content}")
 
+    document_id = str(body.get("documentId") or "").strip() or None
+    
     def _run() -> dict[str, Any]:
         return review.review_contract(
             _review_contract_text(body), party, question, history, body.get("model"),
         )
 
     # 文档解析（_cached_pages）与模型调用均为阻塞式同步 IO，放线程池避免卡住事件循环
-    return await run_in_threadpool(_run)
+    result = await run_in_threadpool(_run)
 
+    #57：对话持久化（按文档保存）
+    if document_id:
+        store.add_review_message(
+            document_id,
+            party,
+            question or "整体风险审查",
+            str(result.get("answer") or ""),
+            result.get("modelUsed"),
+            bool(result.get("truncated")),
+        )
+
+    return result
+
+@app.get("/api/documents/{document_id}/reviews")
+async def list_review_messages(document_id: str):
+    if not store.get_document(document_id):
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    return {"messages": store.list_review_messages(document_id)}
+
+@app.delete("/api/documents/{document_id}/reviews")
+async def clear_review_messages(document_id: str):
+    if not store.get_document(document_id):
+        raise PlatformError(404, "document_not_found", "文档不存在")
+    removed = store.clear_review_messages(document_id)
+    return {"ok": True, "removed": removed}
 
 def _export_rows(document: dict[str, Any], extraction: dict[str, Any]) -> list[list[Any]]:
     rows: list[list[Any]] = [["字段", "取值", "页码", "人工复核"]]

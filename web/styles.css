@@ -227,6 +227,24 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
   background: var(--paper);
 }
 
+body.sidebar-collapsed .register {
+  width: 44px;
+  flex: 0 0 44px;
+  overflow: hidden;
+}
+body.sidebar-collapsed .register > *:not(.register-head) {
+  display: none;
+}
+body.sidebar-collapsed .register-head {
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 0;
+}
+body.sidebar-collapsed .register-head h1,
+body.sidebar-collapsed .register-head #docCount {
+  display: none;
+}
+
 .register-head {
   display: flex;
   align-items: baseline;
@@ -1024,6 +1042,43 @@ textarea { width: 100%; resize: vertical; line-height: 1.7; }
 .settings-row .row-actions { display: flex; gap: 8px; }
 
 .modal-body .hint { margin: 0; font-size: 12px; color: var(--ink-faint); }
+
+/* 只读原文 */
+.source-pane {
+  margin-top: 22px;
+  border: 1px solid var(--rule);
+  background: var(--paper);
+}
+.source-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper-2);
+}
+.source-page-info {
+  font-family: var(--num);
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.source-toolbar .button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.source-content {
+  margin: 0;
+  padding: 18px 22px 24px;
+  max-height: min(62vh, 720px);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--serif);
+  font-size: 13.5px;
+  line-height: 2;
+  color: var(--ink);
+  background: var(--paper);
+}
 
 /* ---------- 风险审查 / 对话 ---------- */
 .review-pane { margin-top: 22px; }

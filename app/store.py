@@ -88,6 +88,19 @@ CREATE TABLE IF NOT EXISTS templates (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS review_messages (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    party TEXT NOT NULL,
+    question TEXT NOT NULL,
+    answer TEXT NOT NULL,
+    model_used TEXT,
+    truncated INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_messages_document ON review_messages(document_id);
 CREATE INDEX IF NOT EXISTS idx_extractions_document ON extractions(document_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_extraction ON reviews(extraction_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
@@ -235,6 +248,10 @@ def get_document(document_id: str) -> dict[str, Any] | None:
 
 def delete_document(document_id: str) -> None:
     with db() as connection:
+        connection.execute(
+            "DELETE FROM review_messages WHERE document_id = ?",
+            (document_id,),
+        )
         connection.execute("DELETE FROM reviews WHERE extraction_id IN"
                            " (SELECT id FROM extractions WHERE document_id = ?)", (document_id,))
         connection.execute("DELETE FROM extractions WHERE document_id = ?", (document_id,))
@@ -339,6 +356,57 @@ def list_reviews(extraction_id: str) -> list[dict[str, Any]]:
     return [{"id": row["id"], "corrections": _loads(row["corrections_json"], {}),
              "note": row["note"], "createdAt": row["created_at"]} for row in rows]
 
+def add_review_message(document_id: str, party: str, question: str, answer: str,
+                       model_used: str | None = None, truncated: bool = False) -> dict[str, Any]:
+    message_id = new_id("msg")
+    stamp = now()
+    with db() as connection:
+        connection.execute(
+            "INSERT INTO review_messages (id, document_id, party, question, answer,"
+            " model_used, truncated, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (message_id, document_id, party, question, answer, model_used,
+             1 if truncated else 0, stamp),
+        )
+    return {
+        "id": message_id,
+        "documentId": document_id,
+        "party": party,
+        "question": question,
+        "answer": answer,
+        "modelUsed": model_used,
+        "truncated": bool(truncated),
+        "createdAt": stamp,
+    }
+
+
+def list_review_messages(document_id: str) -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM review_messages WHERE document_id = ? ORDER BY created_at ASC, rowid ASC",
+            (document_id,),
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "documentId": row["document_id"],
+            "party": row["party"],
+            "question": row["question"],
+            "answer": row["answer"],
+            "modelUsed": row["model_used"],
+            "truncated": bool(row["truncated"]),
+            "createdAt": row["created_at"],
+        }
+        for row in rows
+    ]
+
+
+def clear_review_messages(document_id: str) -> int:
+    with db() as connection:
+        cursor = connection.execute(
+            "DELETE FROM review_messages WHERE document_id = ?",
+            (document_id,),
+        )
+    return cursor.rowcount
 
 def _rule(row: sqlite3.Row) -> dict[str, Any]:
     return {
