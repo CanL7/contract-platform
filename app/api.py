@@ -410,11 +410,7 @@ async def extraction_detail(extraction_id: str):
     extraction = store.get_extraction(extraction_id)
     if not extraction:
         raise PlatformError(404, "extraction_not_found", "抽取结果不存在")
-    return {
-        "extraction": extraction,
-        "reviews": store.list_reviews(extraction_id),
-        "chat": store.list_review_messages(extraction["documentId"]),
-    }
+    return {"extraction": extraction, "reviews": store.list_reviews(extraction_id)}
 
 
 @app.post("/api/extractions/{extraction_id}/review")
@@ -508,8 +504,8 @@ async def run_review(request: Request):
     # 文档解析（_cached_pages）与模型调用均为阻塞式同步 IO，放线程池避免卡住事件循环
     result = await run_in_threadpool(_run)
 
-    #57：对话持久化（按文档保存）
-    if document_id:
+    # #57：对话持久化（按文档保存；审查耗时期间若文档已被删则跳过落库，避免外键报错）
+    if document_id and store.get_document(document_id):
         store.add_review_message(
             document_id,
             party,

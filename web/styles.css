@@ -244,6 +244,12 @@ body.sidebar-collapsed .register-head h1,
 body.sidebar-collapsed .register-head #docCount {
   display: none;
 }
+body.sidebar-collapsed #sidebarToggle {
+  writing-mode: vertical-rl;
+  letter-spacing: 0.2em;
+  white-space: nowrap;
+  padding: 6px 4px;
+}
 
 .register-head {
   display: flex;
@@ -1015,6 +1021,10 @@ body.sidebar-collapsed .register-head #docCount {
   .stage { height: auto; }
   .view { flex-direction: column; overflow: visible; }
   .register { width: 100%; flex: none; border-right: none; border-bottom: 1px solid var(--rule); }
+  body.sidebar-collapsed .register { width: 100%; flex: none; }
+  body.sidebar-collapsed .register-head { flex-direction: row; justify-content: space-between; padding: 12px 16px; }
+  body.sidebar-collapsed .register-head h1 { display: block; }
+  body.sidebar-collapsed #sidebarToggle { writing-mode: horizontal-tb; letter-spacing: normal; padding: 0; }
   .register-list { max-height: 240px; }
   .queue-panel { max-height: 160px; padding: 8px 16px 10px; }
   .proof-pane { padding: 20px 16px 60px; overflow: visible; }
