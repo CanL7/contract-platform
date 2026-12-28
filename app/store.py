@@ -590,8 +590,11 @@ def save_check_results(run_id: str, document_id: str, items: list[dict[str, Any]
     from .errors import PlatformError
     from .packs import CheckResult
 
-    if not get_check_run(run_id):
+    run = get_check_run(run_id)
+    if not run:
         raise PlatformError(404, "check_run_not_found", "核查批次不存在")
+    if run["documentId"] != document_id:
+        raise PlatformError(400, "check_run_document_mismatch", "核查批次与文档不匹配")
     validated: list[CheckResult] = []
     for raw in items:
         try:
