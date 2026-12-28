@@ -104,6 +104,7 @@ CREATE TABLE IF NOT EXISTS check_runs (
     id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL,
     pack_id TEXT NOT NULL DEFAULT 'contract',
+    pack_version TEXT,
     extraction_id TEXT,
     stance TEXT,
     model_requested TEXT,
@@ -204,6 +205,9 @@ def _migrate_columns(connection: sqlite3.Connection) -> None:
             "job_type TEXT NOT NULL DEFAULT 'extract'",
             "check_run_id TEXT",
             "payload_json TEXT",
+        ),
+        "check_runs": (
+            "pack_version TEXT",
         ),
     }
     for table, columns in wanted.items():
@@ -490,10 +494,12 @@ def clear_review_messages(document_id: str) -> int:
     return cursor.rowcount
 
 def _check_run(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "documentId": row["document_id"],
         "packId": row["pack_id"],
+        "packVersion": row["pack_version"] if "pack_version" in keys else None,
         "extractionId": row["extraction_id"],
         "stance": row["stance"],
         "modelRequested": row["model_requested"],
@@ -533,17 +539,23 @@ def _check_result(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def create_check_run(record: dict[str, Any]) -> dict[str, Any]:
+    from .errors import PlatformError
+
+    document_id = str(record.get("documentId") or "").strip()
+    if not document_id or not get_document(document_id):
+        raise PlatformError(404, "document_not_found", "文档不存在，无法写入核查记录")
     run_id = new_id("chk")
     stamp = now()
     with db() as connection:
         connection.execute(
-            "INSERT INTO check_runs (id, document_id, pack_id, extraction_id, stance,"
+            "INSERT INTO check_runs (id, document_id, pack_id, pack_version, extraction_id, stance,"
             " model_requested, model_used, provider, fallback, status, summary_json,"
-            " latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 run_id,
-                record["documentId"],
+                document_id,
                 record.get("packId") or "contract",
+                record.get("packVersion"),
                 record.get("extractionId"),
                 record.get("stance"),
                 record.get("modelRequested"),
@@ -575,11 +587,30 @@ def list_check_runs(document_id: str) -> list[dict[str, Any]]:
 
 
 def save_check_results(run_id: str, document_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    from .errors import PlatformError
+    from .packs import CheckResult
+
+    run = get_check_run(run_id)
+    if not run:
+        raise PlatformError(404, "check_run_not_found", "核查批次不存在")
+    if run["documentId"] != document_id:
+        raise PlatformError(400, "check_run_document_mismatch", "核查批次与文档不匹配")
+    validated: list[CheckResult] = []
+    for raw in items:
+        try:
+            validated.append(
+                raw if isinstance(raw, CheckResult) else CheckResult.model_validate(raw)
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise PlatformError(400, "invalid_check_result", f"核查结果格式非法：{exc}") from exc
+
     stamp = now()
     with db() as connection:
-        for item in items:
-            result_id = item.get("id") or new_id("chkres")
-            evidence = item.get("evidence") or {}
+        # 幂等覆写：避免同一 run_id 重复写入产生重复行
+        connection.execute("DELETE FROM check_results WHERE run_id = ?", (run_id,))
+        for item in validated:
+            result_id = item.id or new_id("chkres")
+            evidence = item.evidence
             connection.execute(
                 "INSERT INTO check_results (id, run_id, document_id, rule_id, rule_title, kind,"
                 " status, severity, message, suggestion, evidence_quote, evidence_page,"
@@ -590,20 +621,20 @@ def save_check_results(run_id: str, document_id: str, items: list[dict[str, Any]
                     result_id,
                     run_id,
                     document_id,
-                    item.get("ruleId"),
-                    item["ruleTitle"],
-                    item["kind"],
-                    item["status"],
-                    item.get("severity") or "medium",
-                    item["message"],
-                    item.get("suggestion") or "",
-                    evidence.get("quote") or "",
-                    evidence.get("page"),
-                    evidence.get("offsetStart"),
-                    evidence.get("offsetEnd"),
-                    1 if evidence.get("verified") else 0,
-                    _dump(item.get("kbSources") or []),
-                    _dump(item.get("meta") or {}),
+                    item.ruleId,
+                    item.ruleTitle,
+                    item.kind,
+                    item.status,
+                    item.severity,
+                    item.message,
+                    item.suggestion,
+                    evidence.quote,
+                    evidence.page,
+                    evidence.offsetStart,
+                    evidence.offsetEnd,
+                    1 if evidence.verified else 0,
+                    _dump(item.kbSources),
+                    _dump(item.meta),
                     stamp,
                 ),
             )

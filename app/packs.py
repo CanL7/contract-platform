@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -13,6 +14,7 @@ from pydantic import BaseModel, Field
 from .config import BASE
 from .errors import PlatformError
 
+logger = logging.getLogger(__name__)
 DEFAULT_PACK_ID = "contract"
 
 
@@ -151,11 +153,14 @@ def _packs_fingerprint(root: Path) -> tuple[tuple[str, int], ...]:
 
 
 @lru_cache(maxsize=8)
-def _load_packs_cached(root_str: str, _fingerprint: tuple[tuple[str, int], ...]) -> dict[str, PackConfig]:
+def _load_packs_cached(
+    root_str: str, _fingerprint: tuple[tuple[str, int], ...]
+) -> tuple[dict[str, PackConfig], dict[str, str]]:
     root = Path(root_str)
     loaded: dict[str, PackConfig] = {}
+    errors: dict[str, str] = {}
     if not root.is_dir():
-        return loaded
+        return loaded, errors
     for child in sorted(root.iterdir()):
         manifest = child / "pack.json"
         if not child.is_dir() or not manifest.is_file():
@@ -163,13 +168,15 @@ def _load_packs_cached(root_str: str, _fingerprint: tuple[tuple[str, int], ...])
         try:
             raw = json.loads(manifest.read_text("utf-8"))
             pack = PackConfig.model_validate(raw)
-        except Exception as exc:  # noqa: BLE001
-            raise PlatformError(500, "pack_invalid", f"场景包「{child.name}」配置无效：{exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - 单个坏包降级跳过，绝不拖垮 /api/health 与其余好包
+            logger.warning("场景包「%s」配置无效，已跳过：%s", child.name, exc)
+            errors[child.name] = str(exc)
+            continue
         loaded[pack.id] = pack
-    return loaded
+    return loaded, errors
 
 
-def _loaded_packs() -> dict[str, PackConfig]:
+def _loaded_packs_and_errors() -> tuple[dict[str, PackConfig], dict[str, str]]:
     root = packs_dir()
     return _load_packs_cached(str(root), _packs_fingerprint(root))
 
@@ -178,8 +185,13 @@ def reload_packs() -> None:
     _load_packs_cached.cache_clear()
 
 
+def pack_errors() -> dict[str, str]:
+    _, errors = _loaded_packs_and_errors()
+    return dict(errors)
+
+
 def list_packs() -> list[PackConfig]:
-    loaded = _loaded_packs()
+    loaded, _ = _loaded_packs_and_errors()
     packs = list(loaded.values())
     packs.sort(key=lambda item: (0 if item.id == DEFAULT_PACK_ID else 1, item.id))
     return packs
@@ -187,11 +199,13 @@ def list_packs() -> list[PackConfig]:
 
 def get_pack(pack_id: str | None = None) -> PackConfig:
     target = (pack_id or DEFAULT_PACK_ID).strip() or DEFAULT_PACK_ID
-    loaded = _loaded_packs()
+    loaded, errors = _loaded_packs_and_errors()
     pack = loaded.get(target)
-    if not pack:
-        raise PlatformError(404, "pack_not_found", f"场景包「{target}」不存在")
-    return pack
+    if pack:
+        return pack
+    if target in errors:
+        raise PlatformError(500, "pack_invalid", f"场景包「{target}」配置无效：{errors[target]}")
+    raise PlatformError(404, "pack_not_found", f"场景包「{target}」不存在")
 
 
 def pack_summary(pack: PackConfig) -> dict[str, Any]:
