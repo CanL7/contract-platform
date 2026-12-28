@@ -67,7 +67,19 @@ def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
     status = str(payload.get("status") or "draft")
     if status not in ("draft", "active", "disabled"):
         status = "draft"
+    kind = str(payload.get("kind") or "extract").strip() or "extract"
+    severity = str(payload.get("severity") or "medium").strip() or "medium"
+    if severity not in ("high", "medium", "low"):
+        severity = "medium"
+    pack_id = str(payload.get("packId") or "contract").strip() or "contract"
+    check_config = payload.get("checkConfig")
+    if check_config is not None and not isinstance(check_config, dict):
+        raise PlatformError(400, "invalid_rule", "checkConfig 必须是对象")
     return {
+        "packId": pack_id,
+        "kind": kind,
+        "severity": severity,
+        "checkConfig": check_config,
         "title": str(payload.get("title") or content[:24]).strip(),
         "content": content,
         "scope": str(payload.get("scope") or "general"),

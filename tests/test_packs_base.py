@@ -161,10 +161,86 @@ def test_checks_skeleton_api() -> None:
             store.delete_document(doc["id"])
 
 
+def test_hotfix_guards() -> None:
+    """验证 PR-0 hotfix：规则更新不丢 pack/kind/checkConfig、坏包降级不拖垮好包、核查结果校验与幂等。"""
+    from app import rules as rule_engine
+    from app.errors import PlatformError
+
+    # 1. rules.update 必须保留 packId / kind / severity / checkConfig
+    store.init_db()
+    created = rule_engine.create({
+        "packId": "demo",
+        "kind": "check",
+        "severity": "high",
+        "checkConfig": {"type": "required_fields", "fields": ["order_no"]},
+        "title": "演示核查规则",
+        "content": "演示包必备单据编号核查",
+        "status": "active",
+    })
+    updated = rule_engine.update(created["id"], {"title": "演示核查规则-改"})
+    check("规则更新保留 packId", updated["packId"] == "demo", str(updated))
+    check("规则更新保留 kind", updated["kind"] == "check", str(updated))
+    check("规则更新保留 severity", updated["severity"] == "high", str(updated))
+    check("规则更新保留 checkConfig",
+          updated["checkConfig"] == {"type": "required_fields", "fields": ["order_no"]}, str(updated))
+    store.delete_rule(created["id"])
+
+    # 2. 坏 pack.json 降级跳过不拖垮 list_packs，显式 get_pack 报 500 pack_invalid
+    tmp_packs = Path(_TMP.name) / "tmp_packs"
+    (tmp_packs / "good").mkdir(parents=True, exist_ok=True)
+    (tmp_packs / "broken").mkdir(parents=True, exist_ok=True)
+    (tmp_packs / "good" / "pack.json").write_text(
+        (ROOT / "packs" / "demo" / "pack.json").read_text("utf-8"), "utf-8"
+    )
+    (tmp_packs / "broken" / "pack.json").write_text("{ bad json", "utf-8")
+    with patch.dict(os.environ, {"PLATFORM_PACKS_DIR": str(tmp_packs)}):
+        packs.reload_packs()
+        good_ids = [p.id for p in packs.list_packs()]
+        errs = packs.pack_errors()
+        check("坏包不拖垮 list_packs", good_ids == ["demo"], str(good_ids))
+        check("坏包记录在 pack_errors", "broken" in errs, str(errs))
+        got_invalid = False
+        try:
+            packs.get_pack("broken")
+        except PlatformError as exc:
+            got_invalid = exc.status == 500 and exc.code == "pack_invalid"
+        check("显式请求坏包报 500 pack_invalid", got_invalid)
+    packs.reload_packs()
+
+    # 3. create_check_run 校验文档存在；save_check_results 校验契约并幂等
+    missing_doc_err = False
+    try:
+        store.create_check_run({"documentId": "doc-not-exist"})
+    except PlatformError as exc:
+        missing_doc_err = exc.status == 404
+    check("不存在文档 create_check_run 报 404", missing_doc_err)
+
+    doc = store.create_document("chk.txt", "text", 1, 10, "", pack_id="demo")
+    try:
+        run = store.create_check_run({"documentId": doc["id"], "packId": "demo", "packVersion": "1.0.0"})
+        check("check_run 记录 packVersion", run["packVersion"] == "1.0.0")
+        bad_status = False
+        try:
+            store.save_check_results(run["id"], doc["id"], [
+                {"ruleTitle": "测试", "kind": "deterministic", "status": "bogus", "message": "x"}
+            ])
+        except PlatformError as exc:
+            bad_status = exc.status == 400 and exc.code == "invalid_check_result"
+        check("非法 CheckResult 状态报 400", bad_status)
+
+        valid_item = {"ruleTitle": "测试", "kind": "deterministic", "status": "pass", "message": "ok"}
+        store.save_check_results(run["id"], doc["id"], [valid_item])
+        twice = store.save_check_results(run["id"], doc["id"], [valid_item])
+        check("save_check_results 重复写入幂等不翻倍", len(twice) == 1, str(len(twice)))
+    finally:
+        store.delete_document(doc["id"])
+
+
 def main() -> int:
     test_packs_loader_and_api()
     test_old_db_migration_and_cascade()
     test_checks_skeleton_api()
+    test_hotfix_guards()
     print("\nALL PR-0 BASE TESTS PASSED")
     return 0
 

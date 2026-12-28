@@ -15,6 +15,7 @@ async def list_packs():
     return {
         "defaultPack": packs.DEFAULT_PACK_ID,
         "packs": [packs.pack_summary(item) for item in items],
+        "errors": packs.pack_errors(),
     }
 
 

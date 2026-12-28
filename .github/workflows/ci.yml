@@ -41,6 +41,8 @@ jobs:
           python tests/test_core.py
           if [ -f tests/test_rules_history.py ]; then python tests/test_rules_history.py; fi
           if [ -f tests/test_pdf_clean.py ]; then python tests/test_pdf_clean.py; fi
+          if [ -f tests/test_knowledge_base.py ]; then python tests/test_knowledge_base.py; fi
+          if [ -f tests/test_packs_base.py ]; then python tests/test_packs_base.py; fi
 
       - name: Build image
         run: docker build -t contract-platform:ci .
