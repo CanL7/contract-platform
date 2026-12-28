@@ -16,6 +16,7 @@ COPY app/ ./app/
 COPY web/ ./web/
 COPY config.json ./
 COPY knowledge_base/ ./knowledge_base/
+COPY packs/ ./packs/
 
 
 RUN useradd --create-home --uid 1000 appuser \

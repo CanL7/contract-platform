@@ -1,0 +1,252 @@
+{
+  "id": "contract",
+  "name": "合同抽取与风险审查",
+  "version": "1.0.0",
+  "description": "通用合同关键字段抽取、规则核查与甲/乙方立场风险审查场景包",
+  "defaultTemplate": {
+    "id": "tpl-default",
+    "name": "通用合同",
+    "fields": [
+      {
+        "key": "contract_title",
+        "label": "合同名称",
+        "hint": "合同标题，如《XX采购合同》",
+        "multi": false,
+        "generic": true,
+        "keywords": ["合同", "协议"]
+      },
+      {
+        "key": "party_a",
+        "label": "甲方",
+        "hint": "甲方全称，含统一社会信用代码（如有）",
+        "multi": false,
+        "generic": true,
+        "keywords": ["甲方", "买方", "委托方", "采购方"]
+      },
+      {
+        "key": "party_b",
+        "label": "乙方",
+        "hint": "乙方全称，含统一社会信用代码（如有）",
+        "multi": false,
+        "generic": true,
+        "keywords": ["乙方", "卖方", "受托方", "供应方"]
+      },
+      {
+        "key": "subject",
+        "label": "标的与内容",
+        "hint": "采购货物、服务或工程的具体内容与范围",
+        "multi": false,
+        "generic": false,
+        "keywords": ["标的", "货物", "服务内容", "范围", "型号", "规格"]
+      },
+      {
+        "key": "amount",
+        "label": "合同金额",
+        "hint": "合同总金额，必须带币种，含税与否照抄原文",
+        "multi": false,
+        "generic": false,
+        "keywords": ["总价", "总额", "总金额", "合同金额", "价款", "人民币", "￥"]
+      },
+      {
+        "key": "payment",
+        "label": "付款方式",
+        "hint": "付款方式与分期节点，每一期单独一条",
+        "multi": true,
+        "generic": false,
+        "keywords": ["付款", "支付", "预付", "尾款", "分期", "结算"]
+      },
+      {
+        "key": "term",
+        "label": "履行期限",
+        "hint": "交付期、服务期、合同有效期，含起止时间",
+        "multi": false,
+        "generic": false,
+        "keywords": ["期限", "交付", "服务期", "有效期", "自", "至"]
+      },
+      {
+        "key": "breach",
+        "label": "违约责任",
+        "hint": "违约责任条款，包括违约金比例或计算方式",
+        "multi": false,
+        "generic": false,
+        "keywords": ["违约", "赔偿", "滞纳金"]
+      },
+      {
+        "key": "termination",
+        "label": "解除条件",
+        "hint": "合同解除或终止的条件",
+        "multi": false,
+        "generic": false,
+        "keywords": ["解除", "终止", "中止"]
+      },
+      {
+        "key": "dispute",
+        "label": "争议解决",
+        "hint": "争议解决方式，包括管辖法院或仲裁机构",
+        "multi": false,
+        "generic": false,
+        "keywords": ["争议", "仲裁", "诉讼", "管辖", "法院"]
+      },
+      {
+        "key": "effective",
+        "label": "生效条件",
+        "hint": "合同生效条件，如签字盖章之日起生效",
+        "multi": false,
+        "generic": false,
+        "keywords": ["生效", "签字", "盖章"]
+      },
+      {
+        "key": "signed_date",
+        "label": "签署日期",
+        "hint": "双方签署日期，格式照抄原文",
+        "multi": false,
+        "generic": false,
+        "keywords": ["签署", "签订", "年月日"]
+      }
+    ]
+  },
+  "extractPrompt": {
+    "role": "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守以下分层要求：",
+    "docLabel": "合同",
+    "baselineRules": [
+      "只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
+      "quote 必须逐字复制片段中的原文，不得改写、概括或用省略号拼接不相邻内容。",
+      "片段中没有提到的字段一律不要输出，不要输出“未提及”“不详”之类的占位值。",
+      "同一字段出现多个取值时，选最明确、最完整的一个；付款方式按分期逐条输出。",
+      "主体名称必须照抄工商全称，不要简写。"
+    ]
+  },
+  "checkRules": [
+    {
+      "id": "chk-contract-required-core",
+      "title": "核心交易要素齐全性",
+      "kind": "deterministic",
+      "severity": "high",
+      "config": {
+        "type": "required_fields",
+        "fields": ["party_a", "party_b", "subject", "amount", "payment", "breach"]
+      }
+    },
+    {
+      "id": "chk-contract-money-consistency",
+      "title": "合同金额数值一致性",
+      "kind": "deterministic",
+      "severity": "high",
+      "config": {
+        "type": "money_consistency",
+        "field": "amount"
+      }
+    },
+    {
+      "id": "chk-contract-payment-sum",
+      "title": "付款节点合计与合同总额一致",
+      "kind": "deterministic",
+      "severity": "high",
+      "config": {
+        "type": "sum_compare",
+        "totalField": "amount",
+        "partsField": "payment",
+        "tolerance": 0.01
+      }
+    },
+    {
+      "id": "chk-contract-signed-date",
+      "title": "签署日期格式规范",
+      "kind": "deterministic",
+      "severity": "low",
+      "config": {
+        "type": "regex_format",
+        "field": "signed_date",
+        "pattern": "\\d{4}\\s*年\\s*\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}",
+        "message": "签署日期格式不常见，无法自动校验"
+      }
+    },
+    {
+      "id": "chk-contract-term-order",
+      "title": "履行期限起止日期顺序",
+      "kind": "deterministic",
+      "severity": "medium",
+      "config": {
+        "type": "date_order",
+        "field": "term"
+      }
+    },
+    {
+      "id": "chk-contract-unfair-terms",
+      "title": "单方权利义务失衡与霸王条款核查",
+      "kind": "llm",
+      "severity": "high",
+      "prompt": "核查合同中是否存在单方任意解除权、无限责任、最终解释权归单方、或违约责任明显不对等的条款；若存在则判 fail 或 warn，并逐字引用原文给出修改建议。",
+      "keywords": ["解除", "违约", "责任", "赔偿", "解释权", "免责"],
+      "useKb": true
+    },
+    {
+      "id": "chk-contract-acceptance-payment",
+      "title": "验收标准与付款触发条件明确性",
+      "kind": "llm",
+      "severity": "medium",
+      "prompt": "核查验收标准、验收期限以及逾期未验收是否视为通过是否明确，付款节点是否与可验证交付条件挂钩，避免无限期拖延付款风险。",
+      "keywords": ["验收", "付款", "支付", "交付", "结算", "质保金"],
+      "useKb": true
+    }
+  ],
+  "review": {
+    "enabled": true,
+    "perspectiveLabel": "审查立场",
+    "stances": ["甲方", "乙方"],
+    "defaultQuestion": "请对这份合同做整体风险审查，指出主要风险并给出修改建议。",
+    "systemPromptFile": "app/prompts/review_system.md"
+  },
+  "scopes": [
+    { "key": "general", "label": "通用" },
+    { "key": "procurement", "label": "采购" },
+    { "key": "service", "label": "服务" },
+    { "key": "lease", "label": "租赁" }
+  ],
+  "defaultExtractRules": [
+    {
+      "title": "金额照抄原文",
+      "content": "合同金额必须逐字照抄原文，保留币种和大小写写法，不得换算或取整。",
+      "fields": ["amount"]
+    },
+    {
+      "title": "当事人用全称",
+      "content": "甲乙双方必须使用合同中的工商登记全称，不得使用简称或以“甲方/乙方”代替。",
+      "fields": ["party_a", "party_b"]
+    },
+    {
+      "title": "缺失不补全",
+      "content": "合同未约定的字段不要输出，禁止根据常识补充期限、违约金或管辖法院。",
+      "fields": []
+    },
+    {
+      "title": "分期逐条列",
+      "content": "付款方式必须按合同中的期次逐条列出，写明比例、金额和触发条件。",
+      "fields": ["payment"]
+    }
+  ],
+  "chunking": {
+    "separators": ["\n第", "\n\n", "\n", "。", "；", "！", "？", "，", ""]
+  },
+  "knowledgeBase": {
+    "root": "knowledge_base",
+    "sources": [
+      { "dir": "01_审查规则与核心法条", "kind": "core", "weight": 0.35 },
+      { "dir": "02_官方标准示范合同库/01_默认推荐导入", "kind": "template", "weight": 0.08 },
+      { "dir": "03_实务案例合同库", "kind": "case", "weight": 0.0 }
+    ],
+    "categoryHints": {
+      "建设工程": ["工程", "施工", "建设", "装修", "承包", "监理", "混凝土", "竣工"],
+      "生活消费": ["租赁", "租房", "房屋", "商品房", "二手车", "健身", "养老", "旅游"],
+      "生产经营": ["采购", "买卖", "服务", "数据", "直播", "运输", "劳动", "承揽", "保管"],
+      "农资农业": ["农业", "农机", "种子", "肥料", "土地", "养殖", "农产品", "农药"],
+      "其他": ["专利", "借款", "中介", "出版", "委托", "贷款", "抵押"]
+    }
+  },
+  "ui": {
+    "brandTitle": "合同抽取",
+    "brandSubtitle": "卷宗工作台",
+    "docNoun": "合同",
+    "uploadLabel": "批量上传合同"
+  }
+}

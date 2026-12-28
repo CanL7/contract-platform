@@ -100,7 +100,49 @@ CREATE TABLE IF NOT EXISTS review_messages (
     FOREIGN KEY (document_id) REFERENCES documents(id)
 );
 
+CREATE TABLE IF NOT EXISTS check_runs (
+    id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL,
+    pack_id TEXT NOT NULL DEFAULT 'contract',
+    extraction_id TEXT,
+    stance TEXT,
+    model_requested TEXT,
+    model_used TEXT,
+    provider TEXT,
+    fallback INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'completed',
+    summary_json TEXT,
+    latency_ms INTEGER DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (document_id) REFERENCES documents(id)
+);
+
+CREATE TABLE IF NOT EXISTS check_results (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    rule_id TEXT,
+    rule_title TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'medium',
+    message TEXT NOT NULL,
+    suggestion TEXT,
+    evidence_quote TEXT,
+    evidence_page INTEGER,
+    evidence_offset_start INTEGER,
+    evidence_offset_end INTEGER,
+    evidence_verified INTEGER DEFAULT 0,
+    kb_sources_json TEXT,
+    meta_json TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES check_runs(id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id) REFERENCES documents(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_review_messages_document ON review_messages(document_id);
+CREATE INDEX IF NOT EXISTS idx_check_runs_document ON check_runs(document_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_check_results_run ON check_results(run_id);
 CREATE INDEX IF NOT EXISTS idx_extractions_document ON extractions(document_id);
 CREATE INDEX IF NOT EXISTS idx_reviews_extraction ON reviews(extraction_id);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
@@ -136,10 +178,33 @@ def init_db() -> None:
 
 
 def _migrate_columns(connection: sqlite3.Connection) -> None:
-    """老库平滑升级：补模板相关列。"""
+    """老库平滑升级：补模板、场景包与核查任务相关列。"""
     wanted = {
-        "extractions": ("template_id TEXT", "template_name TEXT", "template_version INTEGER"),
-        "jobs": ("template_id TEXT",),
+        "documents": (
+            "pack_id TEXT NOT NULL DEFAULT 'contract'",
+        ),
+        "templates": (
+            "pack_id TEXT NOT NULL DEFAULT 'contract'",
+        ),
+        "rules": (
+            "pack_id TEXT NOT NULL DEFAULT 'contract'",
+            "kind TEXT NOT NULL DEFAULT 'extract'",
+            "severity TEXT NOT NULL DEFAULT 'medium'",
+            "check_config_json TEXT",
+        ),
+        "extractions": (
+            "template_id TEXT",
+            "template_name TEXT",
+            "template_version INTEGER",
+            "pack_id TEXT NOT NULL DEFAULT 'contract'",
+        ),
+        "jobs": (
+            "template_id TEXT",
+            "pack_id TEXT NOT NULL DEFAULT 'contract'",
+            "job_type TEXT NOT NULL DEFAULT 'extract'",
+            "check_run_id TEXT",
+            "payload_json TEXT",
+        ),
     }
     for table, columns in wanted.items():
         existing = {
@@ -150,6 +215,9 @@ def _migrate_columns(connection: sqlite3.Connection) -> None:
             name = column.split()[0]
             if name not in existing:
                 connection.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_rules_pack_kind ON rules(pack_id, kind, status)"
+    )
 
 
 def _seed_default_template(connection: sqlite3.Connection) -> None:
@@ -194,20 +262,23 @@ def _document(row: sqlite3.Row) -> dict[str, Any]:
         "kind": row["kind"],
         "pages": row["pages"],
         "chars": row["chars"],
+        "packId": row["pack_id"] if "pack_id" in row.keys() else "contract",
         "createdAt": row["created_at"],
     }
 
 
-def create_document(filename: str, kind: str, pages: int, chars: int, stored_path: str) -> dict[str, Any]:
+def create_document(filename: str, kind: str, pages: int, chars: int, stored_path: str,
+                    pack_id: str = "contract") -> dict[str, Any]:
     document_id = new_id("doc")
+    pack = (pack_id or "contract").strip() or "contract"
     with db() as connection:
         connection.execute(
-            "INSERT INTO documents (id, filename, kind, pages, chars, stored_path, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (document_id, filename, kind, pages, chars, stored_path, now()),
+            "INSERT INTO documents (id, filename, kind, pages, chars, stored_path, pack_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (document_id, filename, kind, pages, chars, stored_path, pack, now()),
         )
     return {"id": document_id, "filename": filename, "kind": kind, "pages": pages,
-            "chars": chars, "storedPath": stored_path}
+            "chars": chars, "packId": pack, "storedPath": stored_path}
 
 
 def list_documents(limit: int = 100) -> list[dict[str, Any]]:
@@ -249,6 +320,14 @@ def get_document(document_id: str) -> dict[str, Any] | None:
 def delete_document(document_id: str) -> None:
     with db() as connection:
         connection.execute(
+            "DELETE FROM check_results WHERE document_id = ?",
+            (document_id,),
+        )
+        connection.execute(
+            "DELETE FROM check_runs WHERE document_id = ?",
+            (document_id,),
+        )
+        connection.execute(
             "DELETE FROM review_messages WHERE document_id = ?",
             (document_id,),
         )
@@ -265,8 +344,8 @@ def create_extraction(record: dict[str, Any]) -> dict[str, Any]:
         connection.execute(
             "INSERT INTO extractions (id, document_id, model_requested, model_used, provider, fallback,"
             " fields_json, missing_json, warnings_json, rejected_json, stats_json, rules_json,"
-            " latency_ms, template_id, template_name, template_version, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " latency_ms, template_id, template_name, template_version, pack_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 extraction_id,
                 record["documentId"],
@@ -284,6 +363,7 @@ def create_extraction(record: dict[str, Any]) -> dict[str, Any]:
                 record.get("templateId"),
                 record.get("templateName"),
                 record.get("templateVersion"),
+                record.get("packId") or "contract",
                 now(),
             ),
         )
@@ -294,6 +374,7 @@ def _extraction(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "documentId": row["document_id"],
+        "packId": row["pack_id"] if "pack_id" in row.keys() else "contract",
         "modelRequested": row["model_requested"],
         "modelUsed": row["model_used"],
         "provider": row["provider"],
@@ -408,9 +489,144 @@ def clear_review_messages(document_id: str) -> int:
         )
     return cursor.rowcount
 
-def _rule(row: sqlite3.Row) -> dict[str, Any]:
+def _check_run(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
+        "documentId": row["document_id"],
+        "packId": row["pack_id"],
+        "extractionId": row["extraction_id"],
+        "stance": row["stance"],
+        "modelRequested": row["model_requested"],
+        "modelUsed": row["model_used"],
+        "provider": row["provider"],
+        "fallback": bool(row["fallback"]),
+        "status": row["status"],
+        "summary": _loads(row["summary_json"], {}),
+        "latencyMs": row["latency_ms"],
+        "createdAt": row["created_at"],
+    }
+
+
+def _check_result(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "runId": row["run_id"],
+        "documentId": row["document_id"],
+        "ruleId": row["rule_id"],
+        "ruleTitle": row["rule_title"],
+        "kind": row["kind"],
+        "status": row["status"],
+        "severity": row["severity"],
+        "message": row["message"],
+        "suggestion": row["suggestion"] or "",
+        "evidence": {
+            "quote": row["evidence_quote"] or "",
+            "page": row["evidence_page"],
+            "offsetStart": row["evidence_offset_start"],
+            "offsetEnd": row["evidence_offset_end"],
+            "verified": bool(row["evidence_verified"]),
+        },
+        "kbSources": _loads(row["kb_sources_json"], []),
+        "meta": _loads(row["meta_json"], {}),
+        "createdAt": row["created_at"],
+    }
+
+
+def create_check_run(record: dict[str, Any]) -> dict[str, Any]:
+    run_id = new_id("chk")
+    stamp = now()
+    with db() as connection:
+        connection.execute(
+            "INSERT INTO check_runs (id, document_id, pack_id, extraction_id, stance,"
+            " model_requested, model_used, provider, fallback, status, summary_json,"
+            " latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run_id,
+                record["documentId"],
+                record.get("packId") or "contract",
+                record.get("extractionId"),
+                record.get("stance"),
+                record.get("modelRequested"),
+                record.get("modelUsed"),
+                record.get("provider"),
+                1 if record.get("fallback") else 0,
+                record.get("status") or "completed",
+                _dump(record.get("summary") or {}),
+                int(record.get("latencyMs") or 0),
+                stamp,
+            ),
+        )
+    return get_check_run(run_id) or {}
+
+
+def get_check_run(run_id: str) -> dict[str, Any] | None:
+    with db() as connection:
+        row = connection.execute("SELECT * FROM check_runs WHERE id = ?", (run_id,)).fetchone()
+    return _check_run(row) if row else None
+
+
+def list_check_runs(document_id: str) -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM check_runs WHERE document_id = ? ORDER BY created_at DESC, rowid DESC",
+            (document_id,),
+        ).fetchall()
+    return [_check_run(row) for row in rows]
+
+
+def save_check_results(run_id: str, document_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    stamp = now()
+    with db() as connection:
+        for item in items:
+            result_id = item.get("id") or new_id("chkres")
+            evidence = item.get("evidence") or {}
+            connection.execute(
+                "INSERT INTO check_results (id, run_id, document_id, rule_id, rule_title, kind,"
+                " status, severity, message, suggestion, evidence_quote, evidence_page,"
+                " evidence_offset_start, evidence_offset_end, evidence_verified,"
+                " kb_sources_json, meta_json, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    result_id,
+                    run_id,
+                    document_id,
+                    item.get("ruleId"),
+                    item["ruleTitle"],
+                    item["kind"],
+                    item["status"],
+                    item.get("severity") or "medium",
+                    item["message"],
+                    item.get("suggestion") or "",
+                    evidence.get("quote") or "",
+                    evidence.get("page"),
+                    evidence.get("offsetStart"),
+                    evidence.get("offsetEnd"),
+                    1 if evidence.get("verified") else 0,
+                    _dump(item.get("kbSources") or []),
+                    _dump(item.get("meta") or {}),
+                    stamp,
+                ),
+            )
+    return list_check_results(run_id)
+
+
+def list_check_results(run_id: str) -> list[dict[str, Any]]:
+    with db() as connection:
+        rows = connection.execute(
+            "SELECT * FROM check_results WHERE run_id = ? ORDER BY rowid ASC",
+            (run_id,),
+        ).fetchall()
+    return [_check_result(row) for row in rows]
+
+
+def _rule(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "packId": row["pack_id"] if "pack_id" in keys else "contract",
+        "kind": row["kind"] if "kind" in keys else "extract",
+        "severity": row["severity"] if "severity" in keys else "medium",
+        "checkConfig": _loads(row["check_config_json"], None) if "check_config_json" in keys else None,
         "title": row["title"],
         "content": row["content"],
         "scope": row["scope"],
@@ -423,9 +639,16 @@ def _rule(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def list_rules(scope: str | None = None, status: str | None = None) -> list[dict[str, Any]]:
+def list_rules(scope: str | None = None, status: str | None = None,
+               pack_id: str | None = None, kind: str | None = "extract") -> list[dict[str, Any]]:
     query = "SELECT * FROM rules"
     clauses, params = [], []
+    if pack_id:
+        clauses.append("pack_id = ?")
+        params.append(pack_id)
+    if kind and kind != "all":
+        clauses.append("kind = ?")
+        params.append(kind)
     if scope:
         clauses.append("(scope = ? OR scope = 'general' OR scope IS NULL)")
         params.append(scope)
@@ -449,12 +672,18 @@ def get_rule(rule_id: str) -> dict[str, Any] | None:
 def create_rule(payload: dict[str, Any]) -> dict[str, Any]:
     rule_id = new_id("rule")
     stamp = now()
+    check_config = payload.get("checkConfig")
     with db() as connection:
         connection.execute(
-            "INSERT INTO rules (id, title, content, scope, fields_json, source_json, status, priority,"
-            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO rules (id, pack_id, kind, severity, check_config_json, title, content,"
+            " scope, fields_json, source_json, status, priority, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 rule_id,
+                payload.get("packId") or "contract",
+                payload.get("kind") or "extract",
+                payload.get("severity") or "medium",
+                _dump(check_config) if check_config is not None else None,
                 payload.get("title") or payload["content"][:24],
                 payload["content"],
                 payload.get("scope") or "general",
@@ -474,11 +703,17 @@ def update_rule(rule_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
     if not rule:
         return None
     merged = {**rule, **{key: value for key, value in patch.items() if value is not None}}
+    check_config = merged.get("checkConfig")
     with db() as connection:
         connection.execute(
-            "UPDATE rules SET title = ?, content = ?, scope = ?, fields_json = ?, source_json = ?,"
+            "UPDATE rules SET pack_id = ?, kind = ?, severity = ?, check_config_json = ?,"
+            " title = ?, content = ?, scope = ?, fields_json = ?, source_json = ?,"
             " status = ?, priority = ?, updated_at = ? WHERE id = ?",
             (
+                merged.get("packId") or "contract",
+                merged.get("kind") or "extract",
+                merged.get("severity") or "medium",
+                _dump(check_config) if check_config is not None else None,
                 merged["title"], merged["content"], merged["scope"], _dump(merged.get("fields") or []),
                 _dump(merged.get("source") or {}), merged["status"], int(merged.get("priority") or 50),
                 now(), rule_id,
@@ -496,6 +731,7 @@ def delete_rule(rule_id: str) -> bool:
 def _template(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
+        "packId": row["pack_id"] if "pack_id" in row.keys() else "contract",
         "name": row["name"],
         "version": row["version"],
         "fields": _loads(row["fields_json"], []),
@@ -505,11 +741,17 @@ def _template(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def list_templates() -> list[dict[str, Any]]:
+def list_templates(pack_id: str | None = None) -> list[dict[str, Any]]:
     with db() as connection:
-        rows = connection.execute(
-            "SELECT * FROM templates ORDER BY builtin DESC, created_at ASC"
-        ).fetchall()
+        if pack_id:
+            rows = connection.execute(
+                "SELECT * FROM templates WHERE pack_id = ? ORDER BY builtin DESC, created_at ASC",
+                (pack_id,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT * FROM templates ORDER BY builtin DESC, created_at ASC"
+            ).fetchall()
     return [_template(row) for row in rows]
 
 
@@ -527,14 +769,16 @@ def default_template() -> dict[str, Any] | None:
     return get_template(templates.DEFAULT_TEMPLATE_ID)
 
 
-def create_template(name: str, fields: list[dict[str, Any]]) -> dict[str, Any]:
+def create_template(name: str, fields: list[dict[str, Any]],
+                    pack_id: str = "contract") -> dict[str, Any]:
     template_id = new_id("tpl")
     stamp = now()
+    pack = (pack_id or "contract").strip() or "contract"
     with db() as connection:
         connection.execute(
-            "INSERT INTO templates (id, name, version, fields_json, builtin, created_at, updated_at)"
-            " VALUES (?, ?, 1, ?, 0, ?, ?)",
-            (template_id, name, _dump(fields), stamp, stamp),
+            "INSERT INTO templates (id, pack_id, name, version, fields_json, builtin, created_at, updated_at)"
+            " VALUES (?, ?, ?, 1, ?, 0, ?, ?)",
+            (template_id, pack, name, _dump(fields), stamp, stamp),
         )
     return get_template(template_id) or {}
 
@@ -562,15 +806,20 @@ def delete_template(template_id: str) -> bool:
 
 
 def _job(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
     return {
         "id": row["id"],
         "documentId": row["document_id"],
+        "packId": row["pack_id"] if "pack_id" in keys else "contract",
+        "jobType": row["job_type"] if "job_type" in keys else "extract",
         "model": row["model"],
         "scope": row["scope"],
         "templateId": row["template_id"],
         "status": row["status"],
         "error": row["error"],
         "extractionId": row["extraction_id"],
+        "checkRunId": row["check_run_id"] if "check_run_id" in keys else None,
+        "payload": _loads(row["payload_json"], {}) if "payload_json" in keys else {},
         "createdAt": row["created_at"],
         "startedAt": row["started_at"],
         "finishedAt": row["finished_at"],
@@ -597,36 +846,49 @@ def document_names(document_ids: list[str]) -> dict[str, str]:
 
 def create_jobs(document_ids: list[str], model: str | None, scope: str,
                 template_id: str | None = None,
-                limit: int = MAX_JOBS_PER_BATCH) -> list[dict[str, Any]]:
+                limit: int = MAX_JOBS_PER_BATCH,
+                *,
+                pack_id: str = "contract",
+                job_type: str = "extract",
+                payload: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     if len(document_ids) > limit:
         raise ValueError(f"一次最多入队 {limit} 份文档")
     created: list[dict[str, Any]] = []
     stamp = now()
+    pack = (pack_id or "contract").strip() or "contract"
+    jtype = (job_type or "extract").strip() or "extract"
+    payload_dict = payload or {}
+    payload_json = _dump(payload_dict) if payload_dict else None
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
         for document_id in document_ids:
             active = connection.execute(
-                "SELECT 1 FROM jobs WHERE document_id = ?"
+                "SELECT 1 FROM jobs WHERE document_id = ? AND job_type = ?"
                 " AND status IN ('queued', 'running') LIMIT 1",
-                (document_id,),
+                (document_id, jtype),
             ).fetchone()
             if active:
                 continue
             job_id = new_id("job")
             connection.execute(
-                "INSERT INTO jobs (id, document_id, model, scope, template_id, status, created_at)"
-                " VALUES (?, ?, ?, ?, ?, 'queued', ?)",
-                (job_id, document_id, model, scope or "general", template_id, stamp),
+                "INSERT INTO jobs (id, document_id, pack_id, job_type, model, scope, template_id,"
+                " payload_json, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)",
+                (job_id, document_id, pack, jtype, model, scope or "general", template_id,
+                 payload_json, stamp),
             )
             created.append({
                 "id": job_id,
                 "documentId": document_id,
+                "packId": pack,
+                "jobType": jtype,
                 "model": model,
                 "scope": scope or "general",
                 "templateId": template_id,
                 "status": "queued",
                 "error": None,
                 "extractionId": None,
+                "checkRunId": None,
+                "payload": payload_dict,
                 "createdAt": stamp,
                 "startedAt": None,
                 "finishedAt": None,
@@ -649,15 +911,24 @@ def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
     return [_job_with_name(row) for row in rows]
 
 
-def active_job(document_id: str) -> dict[str, Any] | None:
+def active_job(document_id: str, job_type: str | None = "extract") -> dict[str, Any] | None:
     with db() as connection:
-        row = connection.execute(
-            "SELECT j.*, d.filename AS document_name FROM jobs j"
-            " LEFT JOIN documents d ON d.id = j.document_id"
-            " WHERE j.document_id = ? AND j.status IN ('queued', 'running')"
-            " ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
-            (document_id,),
-        ).fetchone()
+        if job_type and job_type != "all":
+            row = connection.execute(
+                "SELECT j.*, d.filename AS document_name FROM jobs j"
+                " LEFT JOIN documents d ON d.id = j.document_id"
+                " WHERE j.document_id = ? AND j.job_type = ? AND j.status IN ('queued', 'running')"
+                " ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
+                (document_id, job_type),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                "SELECT j.*, d.filename AS document_name FROM jobs j"
+                " LEFT JOIN documents d ON d.id = j.document_id"
+                " WHERE j.document_id = ? AND j.status IN ('queued', 'running')"
+                " ORDER BY j.created_at DESC, j.rowid DESC LIMIT 1",
+                (document_id,),
+            ).fetchone()
     return _job_with_name(row) if row else None
 
 
@@ -707,7 +978,8 @@ def claim_job() -> dict[str, Any] | None:
 
 
 def finish_job(job_id: str, status: str, extraction_id: str | None = None,
-               error: str | None = None) -> dict[str, Any] | None:
+               error: str | None = None, *,
+               check_run_id: str | None = None) -> dict[str, Any] | None:
     stamp = now()
     with db() as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -716,8 +988,9 @@ def finish_job(job_id: str, status: str, extraction_id: str | None = None,
             connection.rollback()
             return None
         connection.execute(
-            "UPDATE jobs SET status = ?, error = ?, extraction_id = ?, finished_at = ? WHERE id = ?",
-            (status, error[:1000] if error else None, extraction_id, stamp, job_id),
+            "UPDATE jobs SET status = ?, error = ?, extraction_id = ?, check_run_id = ?,"
+            " finished_at = ? WHERE id = ?",
+            (status, error[:1000] if error else None, extraction_id, check_run_id, stamp, job_id),
         )
         connection.commit()
     return get_job(job_id)
@@ -733,7 +1006,8 @@ def retry_job(job_id: str, model: str | None = None) -> dict[str, Any] | None:
         # 状态与模型在一条 UPDATE 中一并更新，避免中途崩溃导致状态不一致
         connection.execute(
             "UPDATE jobs SET model = COALESCE(?, model), status = 'queued', error = NULL,"
-            " extraction_id = NULL, started_at = NULL, finished_at = NULL WHERE id = ?",
+            " extraction_id = NULL, check_run_id = NULL, started_at = NULL, finished_at = NULL"
+            " WHERE id = ?",
             (model or None, job_id),
         )
         connection.commit()
@@ -763,7 +1037,7 @@ def recover_jobs() -> int:
         for row in rows:
             connection.execute(
                 "UPDATE jobs SET status = 'queued', error = ?, extraction_id = NULL,"
-                " started_at = NULL, finished_at = NULL WHERE id = ?",
+                " check_run_id = NULL, started_at = NULL, finished_at = NULL WHERE id = ?",
                 ("服务重启，已重新排队", row["id"]),
             )
             recovered += 1

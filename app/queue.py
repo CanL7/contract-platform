@@ -38,6 +38,11 @@ def _mark_failed(job_id: str, exc: BaseException) -> None:
         logger.exception("标记任务失败时出错 job=%s", job_id)
 
 
+def run_check_job(job: dict[str, Any]) -> dict[str, Any]:
+    """核查清单任务执行钩子（PR-3 接入 app.checklist.run_check）。"""
+    raise NotImplementedError("核查清单执行引擎尚未接入（由 PR-3 实现）")
+
+
 def _process_one() -> bool:
     try:
         job = store.claim_job()
@@ -46,6 +51,20 @@ def _process_one() -> bool:
         return False
     if not job:
         return False
+    job_type = job.get("jobType") or "extract"
+    if job_type == "check":
+        try:
+            check_run = run_check_job(job)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("核查任务失败 job=%s", job["id"])
+            _mark_failed(job["id"], exc)
+            return True
+        try:
+            store.finish_job(job["id"], "succeeded", check_run_id=check_run.get("id"))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("写入核查成功状态失败 job=%s", job["id"])
+            _mark_failed(job["id"], RuntimeError(f"写入成功状态失败: {exc}"))
+        return True
     try:
         extraction = extract_document(
             job["documentId"], job.get("model"), job.get("scope") or "general",
@@ -97,8 +116,17 @@ def stop() -> None:
 
 
 def enqueue(document_ids: list[str], model: str | None,
-            scope: str = "general", template_id: str | None = None) -> list[dict[str, Any]]:
-    return store.create_jobs(document_ids, model, scope, template_id)
+            scope: str = "general", template_id: str | None = None,
+            *, pack_id: str = "contract") -> list[dict[str, Any]]:
+    return store.create_jobs(document_ids, model, scope, template_id,
+                             pack_id=pack_id, job_type="extract")
+
+
+def enqueue_check(document_ids: list[str], model: str | None,
+                  pack_id: str = "contract",
+                  payload: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    return store.create_jobs(document_ids, model, "general", None,
+                             pack_id=pack_id, job_type="check", payload=payload)
 
 
 def retry_job(job_id: str, model: str | None = None) -> dict[str, Any] | None:
@@ -113,8 +141,8 @@ def list_jobs() -> list[dict[str, Any]]:
     return store.list_jobs()
 
 
-def active_job(document_id: str) -> dict[str, Any] | None:
-    return store.active_job(document_id)
+def active_job(document_id: str, job_type: str | None = "extract") -> dict[str, Any] | None:
+    return store.active_job(document_id, job_type=job_type)
 
 
 def clear_finished() -> int:

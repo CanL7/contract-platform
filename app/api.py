@@ -19,7 +19,10 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 
+from . import api_checks
+from . import api_packs
 from . import knowledge_base
+from . import packs
 from . import queue
 from . import review
 from . import rule_history
@@ -145,6 +148,8 @@ async def health():
         "models": model_list(),
         "defaultModel": CONFIG["defaultModel"],
         "fallbackModel": CONFIG.get("fallbackModel"),
+        "defaultPack": packs.DEFAULT_PACK_ID,
+        "packs": [packs.pack_summary(item) for item in packs.list_packs()],
         "fields": [{"key": key, "label": label, "hint": FIELD_HINTS[key]} for key, label in FIELD_LABELS.items()],
         "queueConcurrency": queue.concurrency(),
         "queuePollSeconds": CONFIG.get("queuePollSeconds", 1),
@@ -651,4 +656,6 @@ async def search_rules(request: Request):
     )}
 
 
+app.include_router(api_packs.router)
+app.include_router(api_checks.router)
 app.mount("/", StaticFiles(directory=str(BASE / "web"), html=True), name="web")

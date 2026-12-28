@@ -1,0 +1,99 @@
+{
+  "id": "demo",
+  "name": "采购验收单核查（演示包）",
+  "version": "1.0.0",
+  "description": "非合同零代码改动验证包：验证不改 app/ 源码即可复用抽取、硬校验与语义核查全流程",
+  "defaultTemplate": {
+    "id": "tpl-demo-default",
+    "name": "验收单默认字段",
+    "fields": [
+      {
+        "key": "order_no",
+        "label": "单据编号",
+        "hint": "验收单或采购订单编号，照抄原文",
+        "multi": false,
+        "generic": true,
+        "keywords": ["编号", "单号", "订单号", "PO"]
+      },
+      {
+        "key": "total_amount",
+        "label": "验收总金额",
+        "hint": "带币种的验收总金额，照抄原文不得换算",
+        "multi": false,
+        "generic": false,
+        "keywords": ["总金额", "合计", "总价", "人民币", "￥"]
+      },
+      {
+        "key": "acceptance_date",
+        "label": "验收日期",
+        "hint": "验收签署日期，格式照抄原文",
+        "multi": false,
+        "generic": false,
+        "keywords": ["验收日期", "日期", "签署", "签字"]
+      }
+    ]
+  },
+  "extractPrompt": {
+    "role": "你是业务单据信息抽取助手。只从给定文本片段中抽取字段，严格遵守以下分层要求：",
+    "docLabel": "单据",
+    "baselineRules": [
+      "只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
+      "quote 必须逐字复制片段中的原文，不得改写或拼接不相邻内容。",
+      "片段中没有提到的字段一律不要输出。"
+    ]
+  },
+  "checkRules": [
+    {
+      "id": "chk-demo-required",
+      "title": "验收单关键字段齐全性",
+      "kind": "deterministic",
+      "severity": "high",
+      "config": {
+        "type": "required_fields",
+        "fields": ["order_no", "total_amount", "acceptance_date"]
+      }
+    },
+    {
+      "id": "chk-demo-date-fmt",
+      "title": "验收日期格式规范",
+      "kind": "deterministic",
+      "severity": "medium",
+      "config": {
+        "type": "regex_format",
+        "field": "acceptance_date",
+        "pattern": "\\d{4}\\s*年\\s*\\d{1,2}\\s*月\\s*\\d{1,2}\\s*日|\\d{4}[-/.]\\d{1,2}[-/.]\\d{1,2}",
+        "message": "验收日期格式不常见，请人工核对"
+      }
+    },
+    {
+      "id": "chk-demo-defect-clause",
+      "title": "是否存在未关闭的遗留缺陷或保留意见",
+      "kind": "llm",
+      "severity": "high",
+      "prompt": "检查验收单中是否记录了尚未解决的质量缺陷、尾项清单或保留意见；若存在则判 fail 并逐字引用原文。",
+      "keywords": ["缺陷", "问题", "尾项", "整改", "保留意见", "不合格"],
+      "useKb": false
+    }
+  ],
+  "review": {
+    "enabled": true,
+    "perspectiveLabel": "审核角色",
+    "stances": ["审核人"],
+    "defaultQuestion": "请对这份验收单做整体合规核查，指出异常项和待确认事项。",
+    "systemPromptFile": null
+  },
+  "scopes": [
+    { "key": "general", "label": "通用" }
+  ],
+  "defaultExtractRules": [],
+  "chunking": {
+    "separators": ["\n\n", "\n# ", "\n", "。", "；", "！", "？", "，", ""]
+  },
+  "knowledgeBase": null,
+  "ui": {
+    "brandTitle": "验收单核查",
+    "brandSubtitle": "业务工作台",
+    "docNoun": "验收单",
+    "uploadLabel": "批量上传验收单"
+  }
+}
