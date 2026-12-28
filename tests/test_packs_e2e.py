@@ -25,7 +25,6 @@ sys.path.insert(0, str(ROOT))
 
 _TMP = tempfile.TemporaryDirectory()
 _TMP_PATH = Path(_TMP.name)
-os.environ["PLATFORM_DB"] = str(_TMP_PATH / "e2e.db")
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -267,13 +266,21 @@ def test_bad_pack_error_locates_pack_name() -> None:
         "missing-fields": bad_missing,
         "bad-json": "{not a json",
     }):
-        try:
-            packs.list_packs()
-            check("坏包应抛出 pack_invalid", False, "未抛异常")
-        except PlatformError as exc:
-            check("坏包错误码为 pack_invalid", exc.code == "pack_invalid", str(exc.code))
-            check("坏包报错定位到具体包名",
-                  "missing-fields" in exc.message or "bad-json" in exc.message, exc.message)
+        # PR-0 底座加固（#72）后：单个坏包降级跳过，不拖垮 list_packs / /api/health；
+        # pack_errors() 定位坏包名，get_pack(bad_id) 才抛 pack_invalid。
+        loaded = packs.list_packs()
+        check("坏包降级跳过，好包仍可加载",
+              "ok-pack" in {p.id for p in loaded}, str([p.id for p in loaded]))
+        errors = packs.pack_errors()
+        check("pack_errors 精确定位到每个坏包名",
+              "missing-fields" in errors and "bad-json" in errors, str(list(errors)))
+        for bad_id in ("missing-fields", "bad-json"):
+            try:
+                packs.get_pack(bad_id)
+                check(f"get_pack({bad_id}) 应抛 pack_invalid", False, "未抛异常")
+            except PlatformError as exc:
+                check(f"get_pack({bad_id}) 错误码为 pack_invalid 且定位包名",
+                      exc.code == "pack_invalid" and bad_id in exc.message, exc.message)
     check("恢复默认场景包目录后 contract/demo 正常",
           {"contract", "demo"} <= {p.id for p in packs.list_packs()})
 
@@ -368,6 +375,9 @@ def test_check_job_lifecycle_boundaries() -> None:
 
 def test_legacy_suite_zero_regression() -> None:
     """只读核查旧测试套件：test_core.py 与 test_rules_history.py 全绿。"""
+    if os.environ.get("CI"):
+        defer("旧套件子进程重复核查", "CI 已依次独立运行全部套件，跳过重复进程")
+        return
     py = sys.executable
     for suite in ("test_packs_base.py", "test_rules_history.py", "test_core.py"):
         cmd = [py, str(ROOT / "tests" / suite)]

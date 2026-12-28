@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import sys
 import tempfile
@@ -19,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 _TMP = tempfile.TemporaryDirectory()
-os.environ["PLATFORM_DB"] = str(Path(_TMP.name) / "migration.db")
+_DB_PATH = Path(_TMP.name) / "migration.db"
 
 from app import queue, store  # noqa: E402
 
@@ -264,9 +263,10 @@ def test_legacy_check_lifecycle_and_cascade() -> None:
 
 
 def main() -> int:
-    test_migration_columns_and_backfill()
-    test_legacy_data_readable_and_writable()
-    test_legacy_check_lifecycle_and_cascade()
+    with patch.object(store, "DB_PATH", _DB_PATH):
+        test_migration_columns_and_backfill()
+        test_legacy_data_readable_and_writable()
+        test_legacy_check_lifecycle_and_cascade()
     print("\nALL MIGRATION TESTS PASSED")
     return 0
 
