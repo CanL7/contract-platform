@@ -17,7 +17,16 @@ DEFAULT_TEMPLATE_NAME = "通用合同"
 _KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 
-def default_fields() -> list[dict[str, Any]]:
+def default_fields(pack_id: str | None = None) -> list[dict[str, Any]]:
+    """默认字段列表；传入 pack_id 时优先取该场景包的默认模板字段。"""
+    if pack_id:
+        from . import packs
+
+        pack = packs.get_pack(pack_id)
+        return normalize_fields([
+            item.model_dump() if hasattr(item, "model_dump") else dict(item)
+            for item in pack.defaultTemplate.fields
+        ])
     return [
         {
             "key": key,
@@ -54,12 +63,19 @@ def normalize_fields(raw: Any) -> list[dict[str, Any]]:
         if not label:
             raise PlatformError(400, "invalid_field_label", f"字段 {key} 缺少标签")
         seen.add(key)
+        raw_keywords = item.get("keywords")
+        keywords = (
+            [str(word).strip() for word in raw_keywords if str(word).strip()]
+            if isinstance(raw_keywords, list) else []
+        )
         fields.append(
             {
                 "key": key,
                 "label": label,
                 "hint": hint or label,
                 "multi": bool(item.get("multi")),
+                "generic": bool(item.get("generic")),
+                "keywords": keywords,
                 "order": int(item.get("order", index)),
             }
         )
@@ -86,12 +102,19 @@ def prompt_lines(fields: list[dict[str, Any]]) -> list[str]:
 
 
 def keywords_for(key: str, fields: list[dict[str, Any]]) -> tuple[str, ...]:
+    """字段检索关键词：优先字段自身的 keywords，其次内置合同关键词，再退回标签。"""
+    for item in fields:
+        if item["key"] == key:
+            own = item.get("keywords")
+            if isinstance(own, list) and own:
+                return tuple(str(word) for word in own if str(word).strip())
+            known = FIELD_KEYWORDS.get(key)
+            if known:
+                return known
+            return (item["label"],)
     known = FIELD_KEYWORDS.get(key)
     if known:
         return known
-    for item in fields:
-        if item["key"] == key:
-            return (item["label"],)
     return ()
 
 

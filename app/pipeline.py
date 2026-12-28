@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import inspect
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from . import rules as rule_engine
-from . import store
+from . import packs, rules as rule_engine, store, templates
 from .chunking import split_pages
 from .config import CONFIG, resolve_model
 from .errors import PlatformError
 from .extraction import Extractor, merge, validate
 from .llm import build_llm
 from .parsers import parse_document
+
+
+def _split_pages(pages: list[Any], separators: list[str]) -> list[Any]:
+    """分块：兼容 PR-1（#64）为 split_pages 新增 separators 参数前后的两种签名。"""
+    args = (int(CONFIG["chunkChars"]), int(CONFIG["chunkOverlap"]), int(CONFIG["maxChunks"]))
+    try:
+        accepts_separators = "separators" in inspect.signature(split_pages).parameters
+    except (TypeError, ValueError):
+        accepts_separators = False
+    if accepts_separators:
+        return split_pages(pages, *args, separators=separators)
+    return split_pages(pages, *args)
 
 
 def extract_document(
@@ -28,22 +40,37 @@ def extract_document(
     if not document:
         raise PlatformError(404, "document_not_found", "文档不存在")
 
-    template = store.get_template(template_id) if template_id else store.default_template()
-    if not template:
-        raise PlatformError(404, "template_not_found", "字段模板不存在")
-    fields_spec = template["fields"]
+    pack = packs.get_pack(document.get("packId"))
+    if template_id:
+        template = store.get_template(template_id)
+        if not template:
+            raise PlatformError(404, "template_not_found", "字段模板不存在")
+        fields_spec = template["fields"]
+    else:
+        # 优先使用该场景包在库中的默认模板；未落库则直接用 pack.json 的默认字段定义
+        template = next(
+            (item for item in store.list_templates(pack_id=pack.id)
+             if item["id"] == pack.defaultTemplate.id),
+            None,
+        )
+        if template:
+            fields_spec = template["fields"]
+        else:
+            fields_spec = templates.normalize_fields([
+                field.model_dump() for field in pack.defaultTemplate.fields
+            ])
+            template = {
+                "id": pack.defaultTemplate.id,
+                "name": pack.defaultTemplate.name,
+                "version": pack.version,
+            }
 
     path = Path(document["storedPath"])
     if not path.exists():
         raise PlatformError(410, "file_missing", "原始文件已被删除，请重新上传")
 
     parsed = parse_document(document["filename"], path.read_bytes())
-    chunks = split_pages(
-        parsed.pages,
-        int(CONFIG["chunkChars"]),
-        int(CONFIG["chunkOverlap"]),
-        int(CONFIG["maxChunks"]),
-    )
+    chunks = _split_pages(parsed.pages, list(pack.chunking.separators))
 
     pages_by_number = {page.number: page.text for page in parsed.pages}
     choice = resolve_model(model_alias)
@@ -51,12 +78,15 @@ def extract_document(
         build_llm(choice, int(CONFIG["maxTokens"])),
         pages_by_number,
         fields_spec,
+        pack_id=pack.id,
     )
 
     per_chunk_rules: dict[int, list[dict[str, Any]]] = {}
     rule_index: dict[str, dict[str, Any]] = {}
     for chunk in chunks:
-        hits = rule_engine.search(chunk.text, scope=scope, limit=int(CONFIG["rulesPerChunk"]))
+        hits = rule_engine.search(
+            chunk.text, scope=scope, pack_id=pack.id, limit=int(CONFIG["rulesPerChunk"])
+        )
         per_chunk_rules[chunk.index] = hits
         for rule in hits:
             rule_index[rule["id"]] = rule
