@@ -100,7 +100,9 @@ def _split_oversize_body(body: str, budget: int) -> tuple[str, str]:
     if cut == -1:
         cut = head.rfind("\n")
     if cut <= 0:
-        # 连一个断点都没有（超长无标点行）：按预算硬切，剩余交给下一块续接
+        # 没有可用的断点：cut == -1 表示整段无标点/换行；cut == 0 表示断点落在
+        # 首字符（切在这里只会产生单字碎片）。两种情况都按预算硬切，剩余交给
+        # 下一块续接，绝不丢尾字。
         return body[:budget], body[budget:]
     cut += 1  # 断点标点保留在本块
     return body[:cut], body[cut:]
@@ -144,11 +146,17 @@ def _chunk_markdown(
     def flush() -> None:
         nonlocal carry
         body = "\n".join(buf).strip()
-        # 有续接余量时，先把上一块的剩余正文接到本块开头，保证不丢尾字
+        # 有续接余量时，先把上一块的剩余正文接到本块开头，保证不丢尾字。
+        # 注意：续接余量是「上一块被切下的尾巴」，即便不足 20 字也必须保留，
+        # 不能当作过短段落丢弃，否则超长正文的结尾会永久丢失。
+        had_carry = bool(carry)
         if carry:
             body = (carry + "\n" + body).strip()
             carry = ""
-        if len(body) < 20:
+        if not body:
+            return
+        if len(body) < 20 and not had_carry:
+            # 无续接余量的独立短段落才跳过；带余量的短内容仍需成块
             return
         label = heading or "正文"
         make_chunk(body, label)
@@ -172,7 +180,7 @@ def _chunk_markdown(
     # 保证超长正文被完整分成多块，不丢尾字。
     while carry:
         body = carry.strip()
-        if len(body) < 20:
+        if not body:
             break
         label = heading or "正文"
         make_chunk(body, label)

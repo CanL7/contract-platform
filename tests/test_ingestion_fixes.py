@@ -53,6 +53,24 @@ def test_kb_oversize_no_char_loss() -> None:
     check("超预算正文续接不丢尾字", "结尾特字" in joined, joined[-30:])
 
 
+def test_kb_short_tail_not_dropped() -> None:
+    """续接余量 < 20 字（短尾）也绝不丢弃 —— 回归 AI 评审指出的丢字边界。"""
+    # 构造：正文恰好被句号边界切出 < 20 字的短尾，且结尾无句号
+    seg = "这是一句正常的话。" * 100  # 900 字
+    body = seg[:893] + "结尾短尾"     # 897 字，短尾 4 字 < 20
+    text = f"# 第一章\n{body}"
+    chunks = knowledge_base._chunk_markdown(text, "short_tail.md", "core", "", max_chars=900)
+
+    # 去掉每块首行前缀（文件名+标题）后，正文字符总量必须与原文完全一致
+    body_only = []
+    for c in chunks:
+        lines = c["content"].split("\n", 1)
+        body_only.append(lines[1] if len(lines) > 1 else lines[0])
+    joined = "".join(body_only)
+    check("短尾续接不丢字", joined == body, f"丢失 {len(body) - len(joined)} 字")
+    check("短尾内容保留", "结尾短尾" in joined, joined[-20:])
+
+
 # ====================== 2. 表格空列不左移 ======================
 
 def test_normalize_row_keeps_empty_cells() -> None:
@@ -171,6 +189,7 @@ def test_tiny_text_raises_platform_error() -> None:
 def main() -> int:
     test_kb_long_clause_no_tail_loss()
     test_kb_oversize_no_char_loss()
+    test_kb_short_tail_not_dropped()
     test_normalize_row_keeps_empty_cells()
     test_normalize_row_all_empty_kept_by_caller()
     test_large_table_keeps_header_across_chunks()
