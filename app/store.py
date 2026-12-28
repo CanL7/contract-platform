@@ -911,9 +911,9 @@ def list_jobs(limit: int = 200) -> list[dict[str, Any]]:
     return [_job_with_name(row) for row in rows]
 
 
-def active_job(document_id: str, job_type: str | None = None) -> dict[str, Any] | None:
+def active_job(document_id: str, job_type: str | None = "extract") -> dict[str, Any] | None:
     with db() as connection:
-        if job_type:
+        if job_type and job_type != "all":
             row = connection.execute(
                 "SELECT j.*, d.filename AS document_name FROM jobs j"
                 " LEFT JOIN documents d ON d.id = j.document_id"

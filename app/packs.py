@@ -136,8 +136,22 @@ class CheckResult(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
 
 
+def _packs_fingerprint(root: Path) -> tuple[tuple[str, int], ...]:
+    if not root.is_dir():
+        return ()
+    entries: list[tuple[str, int]] = []
+    for child in sorted(root.iterdir()):
+        manifest = child / "pack.json"
+        if child.is_dir() and manifest.is_file():
+            try:
+                entries.append((child.name, manifest.stat().st_mtime_ns))
+            except OSError:
+                continue
+    return tuple(entries)
+
+
 @lru_cache(maxsize=8)
-def _load_packs_cached(root_str: str) -> dict[str, PackConfig]:
+def _load_packs_cached(root_str: str, _fingerprint: tuple[tuple[str, int], ...]) -> dict[str, PackConfig]:
     root = Path(root_str)
     loaded: dict[str, PackConfig] = {}
     if not root.is_dir():
@@ -146,10 +160,18 @@ def _load_packs_cached(root_str: str) -> dict[str, PackConfig]:
         manifest = child / "pack.json"
         if not child.is_dir() or not manifest.is_file():
             continue
-        raw = json.loads(manifest.read_text("utf-8"))
-        pack = PackConfig.model_validate(raw)
+        try:
+            raw = json.loads(manifest.read_text("utf-8"))
+            pack = PackConfig.model_validate(raw)
+        except Exception as exc:  # noqa: BLE001
+            raise PlatformError(500, "pack_invalid", f"场景包「{child.name}」配置无效：{exc}") from exc
         loaded[pack.id] = pack
     return loaded
+
+
+def _loaded_packs() -> dict[str, PackConfig]:
+    root = packs_dir()
+    return _load_packs_cached(str(root), _packs_fingerprint(root))
 
 
 def reload_packs() -> None:
@@ -157,7 +179,7 @@ def reload_packs() -> None:
 
 
 def list_packs() -> list[PackConfig]:
-    loaded = _load_packs_cached(str(packs_dir()))
+    loaded = _loaded_packs()
     packs = list(loaded.values())
     packs.sort(key=lambda item: (0 if item.id == DEFAULT_PACK_ID else 1, item.id))
     return packs
@@ -165,7 +187,7 @@ def list_packs() -> list[PackConfig]:
 
 def get_pack(pack_id: str | None = None) -> PackConfig:
     target = (pack_id or DEFAULT_PACK_ID).strip() or DEFAULT_PACK_ID
-    loaded = _load_packs_cached(str(packs_dir()))
+    loaded = _loaded_packs()
     pack = loaded.get(target)
     if not pack:
         raise PlatformError(404, "pack_not_found", f"场景包「{target}」不存在")

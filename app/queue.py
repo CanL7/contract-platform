@@ -141,7 +141,7 @@ def list_jobs() -> list[dict[str, Any]]:
     return store.list_jobs()
 
 
-def active_job(document_id: str, job_type: str | None = None) -> dict[str, Any] | None:
+def active_job(document_id: str, job_type: str | None = "extract") -> dict[str, Any] | None:
     return store.active_job(document_id, job_type=job_type)
 
 

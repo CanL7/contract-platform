@@ -125,9 +125,11 @@ def test_old_db_migration_and_cascade() -> None:
         ])
         check("核查结果落库可查", len(saved) == 1 and saved[0]["evidence"]["verified"] is True)
 
-        # 同文档允许同时排队 extract 与 check 两类任务
-        j_ext = queue.enqueue(["doc-old"], "deepseek-flash")
+        # 同文档允许同时排队 extract 与 check 两类任务；check 不阻塞 extract 判重
         j_chk = queue.enqueue_check(["doc-old"], "deepseek-flash", pack_id="demo")
+        check("check 任务不阻塞 extract 活跃检测", queue.active_job("doc-old") is None)
+        check("按 job_type=check 可查到活跃核查任务", queue.active_job("doc-old", job_type="check") is not None)
+        j_ext = queue.enqueue(["doc-old"], "deepseek-flash")
         check("同文档并行排队 extract 与 check", len(j_ext) == 1 and len(j_chk) == 1)
 
         with patch("app.queue.run_check_job", return_value={"id": run["id"]}):
