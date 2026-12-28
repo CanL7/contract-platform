@@ -87,6 +87,10 @@ class ParsedDocument:
     warnings: list[str] = field(default_factory=list)
     # 记录解析中识别到的表格数量，供上游汇总提示（可选，用于诊断）。
     table_count: int = 0
+    # 解析覆盖信息：OCR 页数、OCR 失败页数、降级表格数，供上游提示与诊断。
+    ocr_page_count: int = 0
+    ocr_failed_pages: int = 0
+    degraded_table_count: int = 0
 
     @property
     def chars(self) -> int:
@@ -380,9 +384,12 @@ def _table_block(rows: list[str]) -> str:
 
 
 def _normalize_row(cells: list[str]) -> str:
-    """把一行单元格拼成一条记录，用 | 分隔列，去掉单元格内部换行。"""
+    """把一行单元格拼成一条记录，用 | 分隔列，去掉单元格内部换行。
+
+    空单元格保留空位占位（不左移），确保列对齐；只有整行为空才由调用方跳过。
+    """
     cleaned = [re.sub(r"\s+", " ", (cell or "").strip()) for cell in cells]
-    return " | ".join(cell for cell in cleaned if cell)
+    return " | ".join(cleaned)
 
 
 def _extract_pdf_tables(page) -> tuple[list[list[str]], list[tuple[float, float, float, float]], list[str]]:
@@ -533,52 +540,63 @@ def _ocr_page(engine, page, page_number: int) -> tuple[str, list[str]]:
     return "\n".join(lines), []
 
 
-def _parse_pdf_ocr(document, ocr_pages: int) -> tuple[list[Page], list[str], bool]:
-    """对扫描件逐页 OCR，返回 (pages, warnings, 是否识别出有效文本)。
+def _page_has_image(page) -> bool:
+    """判断单页是否含图片（光栅图像），用于混合 PDF 的按页 OCR 判定。"""
+    try:
+        return bool(page.get_images(full=True))
+    except Exception:  # noqa: BLE001 - 判定失败按无图处理
+        return False
 
-    页数超过上限时直接报错；总耗时超限时中断并保留已识别部分。
+
+def _parse_pdf_ocr(document, ocr_page_indices: list[int]) -> tuple[list[Page], list[str], int, int]:
+    """对指定页面（混合 PDF 的扫描页）执行 OCR 兜底。
+
+    返回 (ocr_pages, warnings, ocr_page_count, ocr_failed_pages)。仅 OCR 给定索引的页，
+    其余页保留文字层解析结果。页数/总耗时超限时中断并告警，不抛 500。
     """
     engine = _get_ocr_engine()
     if engine is None:
-        raise PlatformError(
-            422, "ocr_unavailable",
-            "扫描件需要 OCR，但 OCR 组件不可用。请确认已安装 rapidocr-onnxruntime 依赖。",
-        )
+        # 引擎缺失：不能 OCR，但文字层已可用，降级为告警而非报错
+        return [], [f"检测到 {len(ocr_page_indices)} 页扫描内容，但 OCR 组件不可用，已跳过这些页"], 0, len(ocr_page_indices)
 
-    if ocr_pages > MAX_OCR_PAGES:
-        raise PlatformError(
-            413, "scanned_pdf_too_long",
-            f"扫描件共 {ocr_pages} 页，超过 {MAX_OCR_PAGES} 页 OCR 上限",
-        )
+    if len(ocr_page_indices) > MAX_OCR_PAGES:
+        # 超过 OCR 页数上限：跳过超出部分并告警
+        overflow = len(ocr_page_indices) - MAX_OCR_PAGES
+        ocr_page_indices = ocr_page_indices[:MAX_OCR_PAGES]
+        warnings = [f"扫描页共 {len(ocr_page_indices) + overflow} 页，超过 {MAX_OCR_PAGES} 页 OCR 上限，已跳过 {overflow} 页"]
+    else:
+        warnings = []
 
     started = time.monotonic()
-    pages: list[Page] = []
-    warnings: list[str] = []
+    ocr_pages: list[Page] = []
+    ocr_failed = 0
     timed_out = False
-    for index in range(ocr_pages):
+    for index in ocr_page_indices:
         if time.monotonic() - started > OCR_TIMEOUT_SECONDS:
             timed_out = True
             break
         text, low_conf = _ocr_page(engine, document[index], index + 1)
         warnings.extend(low_conf)
         if text.strip():
-            pages.append(Page(index + 1, _clean(text)))
+            ocr_pages.append(Page(index + 1, _clean(text)))
+        else:
+            ocr_failed += 1
 
     if timed_out:
-        warnings.append(f"扫描件 OCR 超过 {int(OCR_TIMEOUT_SECONDS)} 秒，已截断至前 {len(pages)} 页")
+        warnings.append(f"扫描页 OCR 超过 {int(OCR_TIMEOUT_SECONDS)} 秒，已截断")
+        # 未完成的页面计入失败
+        done = {p.number - 1 for p in ocr_pages}
+        ocr_failed += sum(1 for i in ocr_page_indices if i not in done and _page_has_image(document[i]))
 
-    total = sum(len(page.text) for page in pages)
-    if total < 10:
-        raise PlatformError(
-            422, "scanned_pdf_unsupported",
-            "扫描件 OCR 未能识别出有效文字，请核对文件是否清晰或换用电子版。",
-        )
-
-    recognized = len(pages) > 0
-    return pages, warnings, recognized
+    return ocr_pages, warnings, len(ocr_pages), ocr_failed
 
 
-def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool]:
+def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool, int, int, int]:
+    """解析 PDF，返回 (pages, warnings, used_ocr, ocr_page_count, ocr_failed_pages, degraded_table_count)。
+
+    混合 PDF：逐页判定，单页文字层 < 20 字且含图片时仅对该页 OCR 兜底，
+    避免整篇误判为扫描件、或扫描页被静默跳过。
+    """
     try:
         document = pymupdf.open(stream=data, filetype="pdf")
     except Exception as exc:
@@ -587,20 +605,55 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool]:
     try:
         if document.page_count > MAX_PAGES:
             raise PlatformError(413, "document_too_long", f"PDF 共 {document.page_count} 页，超过 {MAX_PAGES} 页上限")
+
+        # 逐页解析文字层 + 表格，并识别「文字层过少且含图片」的扫描页
         pages: list[Page] = []
+        page_texts: list[tuple[int, str]] = []
         degraded_warnings: list[str] = []
+        degraded_table_count = 0
+        ocr_page_indices: list[int] = []
+
         for index in range(document.page_count):
             page = document[index]
             tables, boxes, degraded = _extract_pdf_tables(page)
-            degraded_warnings.extend(degraded)
+            if degraded:
+                degraded_warnings.extend(degraded)
+                degraded_table_count += len(degraded)
             if tables:
                 page_text = _merge_pdf_text_and_tables(
                     page, _clean(page.get_text("text")), tables, boxes
                 )
             else:
                 page_text = _clean(_reorder_multi_column(page))
+            # 扫描页判定：该页文字层过少且含图片 → 待 OCR
+            if len(page_text.strip()) < 20 and _page_has_image(page):
+                ocr_page_indices.append(index)
+                if page_text.strip():
+                    page_texts.append((index, page_text))
+                continue
             if page_text.strip():
-                pages.append(Page(index + 1, page_text))
+                page_texts.append((index, page_text))
+
+        # 对扫描页做按页 OCR 兜底，替换/补充对应页文本
+        used_ocr = False
+        ocr_page_count = 0
+        ocr_failed_pages = 0
+        if ocr_page_indices:
+            used_ocr = True
+            ocr_pages, ocr_warnings, ocr_page_count, ocr_failed_pages = _parse_pdf_ocr(document, ocr_page_indices)
+            warnings = list(degraded_warnings) + ocr_warnings
+            by_index = {p.number - 1: p for p in ocr_pages}
+            # 用 OCR 结果替换扫描页，保留其余文字层页面
+            merged: dict[int, str] = {}
+            for idx, text in page_texts:
+                merged[idx] = text
+            for idx in ocr_page_indices:
+                if idx in by_index:
+                    merged[idx] = by_index[idx].text
+            pages = [Page(idx + 1, merged[idx]) for idx in sorted(merged) if merged[idx].strip()]
+        else:
+            warnings = list(degraded_warnings)
+            pages = [Page(idx + 1, text) for idx, text in page_texts if text.strip()]
 
         # 全局页眉页脚/页码清理
         pages = _remove_headers_footers(pages)
@@ -609,14 +662,30 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool]:
         pages = [page for page in pages if page.text]
 
         total = sum(len(page.text) for page in pages)
-        # 扫描件判定：文字层几乎为空（图片型 PDF），转入 OCR 逐页识别
-        if total < 50:
-            ocr_pages, ocr_warnings, _ = _parse_pdf_ocr(document, document.page_count)
-            return ocr_pages, ocr_warnings, True
-        warnings = list(degraded_warnings)
+        # 纯扫描件判定：整篇文字层几乎为空且未逐页命中（极端图片型 PDF）
+        if total < 10:
+            if used_ocr:
+                # 已 OCR 过但仍无有效文字：明确报错，不抛 500
+                raise PlatformError(
+                    422, "scanned_pdf_unsupported",
+                    "扫描件 OCR 未能识别出有效文字，请核对文件是否清晰或换用电子版。",
+                )
+            # 未触发逐页 OCR 但整体为空：尝试整体 OCR 兜底
+            ocr_pages, ocr_warnings, ocr_page_count, ocr_failed_pages = _parse_pdf_ocr(
+                document, list(range(document.page_count))
+            )
+            if sum(len(p.text) for p in ocr_pages) < 10:
+                raise PlatformError(
+                    422, "scanned_pdf_unsupported",
+                    "扫描件 OCR 未能识别出有效文字，请核对文件是否清晰或换用电子版。",
+                )
+            return ocr_pages, ocr_warnings, True, ocr_page_count, ocr_failed_pages, degraded_table_count
+
+        if not pages:
+            raise PlatformError(422, "empty_pdf", "PDF 未解析出任何正文")
         if total / max(len(pages), 1) < 30:
             warnings.append("文本密度偏低，部分页面可能是图片，建议核对原文")
-        return pages, warnings, False
+        return pages, warnings, used_ocr, ocr_page_count, ocr_failed_pages, degraded_table_count
     finally:
         document.close()
 
@@ -684,18 +753,29 @@ def parse_document(filename: str, data: bytes) -> ParsedDocument:
         suffix = ".pdf"
 
     if suffix == ".pdf":
-        pages, warnings, used_ocr = _parse_pdf(data)
+        pages, warnings, used_ocr, ocr_page_count, ocr_failed_pages, degraded_table_count = _parse_pdf(data)
         kind = "pdf-ocr" if used_ocr else "pdf"
     elif suffix == ".docx":
         pages, warnings = _parse_docx(data)
         kind = "docx"
+        ocr_page_count = ocr_failed_pages = degraded_table_count = 0
     elif suffix in (".txt", ".md", ""):
         pages, warnings = _parse_text(data)
         kind = "text"
+        ocr_page_count = ocr_failed_pages = degraded_table_count = 0
     elif suffix == ".doc":
         raise PlatformError(415, "doc_not_supported", "暂不支持旧版 .doc，请另存为 .docx 或 PDF")
     else:
         raise PlatformError(415, "unsupported_type", f"不支持的文件类型：{suffix or '未知'}，目前支持 PDF / DOCX / TXT")
 
     table_count = sum(page.text.count(TABLE_START) for page in pages)
-    return ParsedDocument(filename or f"contract.{kind}", kind, pages, warnings, table_count)
+    return ParsedDocument(
+        filename or f"contract.{kind}",
+        kind,
+        pages,
+        warnings,
+        table_count,
+        ocr_page_count,
+        ocr_failed_pages,
+        degraded_table_count,
+    )
