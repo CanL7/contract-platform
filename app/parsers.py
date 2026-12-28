@@ -416,7 +416,7 @@ def _extract_pdf_tables(page) -> tuple[list[list[str]], list[tuple[float, float,
         for row in data:
             # 过滤整行为空的占位行，避免产生无意义的分隔
             if row and any((cell or "").strip() for cell in row):
-                rows.append(_normalize_row([str(cell) for cell in row]))
+                rows.append(_normalize_row(["" if cell is None else str(cell) for cell in row]))
         if rows:
             tables.append(rows)
             boxes.append(tuple(table.bbox))
@@ -603,6 +603,8 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool, int, int, int]
         raise PlatformError(422, "pdf_open_failed", f"PDF 打开失败：{exc}") from exc
 
     try:
+        if document.is_encrypted:
+            raise PlatformError(422, "encrypted_pdf", "PDF 已加密，请先解除密码后再上传")
         if document.page_count > MAX_PAGES:
             raise PlatformError(413, "document_too_long", f"PDF 共 {document.page_count} 页，超过 {MAX_PAGES} 页上限")
 
@@ -664,6 +666,11 @@ def _parse_pdf(data: bytes) -> tuple[list[Page], list[str], bool, int, int, int]
         total = sum(len(page.text) for page in pages)
         # 纯扫描件判定：整篇文字层几乎为空且未逐页命中（极端图片型 PDF）
         if total < 10:
+            if _get_ocr_engine() is None:
+                raise PlatformError(
+                    422, "ocr_unavailable",
+                    "扫描件需要 OCR，但 OCR 组件不可用。请确认已安装 rapidocr-onnxruntime 依赖。",
+                )
             if used_ocr:
                 # 已 OCR 过但仍无有效文字：明确报错，不抛 500
                 raise PlatformError(

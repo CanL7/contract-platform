@@ -12,11 +12,11 @@ from .parsers import Page, TABLE_START, TABLE_END
 
 SEPARATORS = ["\n第", "\n", "。", "；", "！", "？", "，", ""]
 
-# 条款编号两级识别（轻量正则，不做复杂文档树）：
+# 条款编号两级识别（轻量正则，限定行首，防止误匹配正文里的“按第3条约定”）：
 #   一级：第X条（中文/数字）
 #   二级：一、/1.1 等层级序号
-_CLAUSE_NO_RE = re.compile(r"第\s*([一二三四五六七八九十百千万零〇\d]+)\s*条")
-_CLAUSE_TITLE_RE = re.compile(r"第\s*[一二三四五六七八九十百千万零〇\d]+\s*条\s*[（(]?([^（(\n]{0,40})")
+_CLAUSE_NO_RE = re.compile(r"^\s*第\s*([一二三四五六七八九十百千万零〇\d]+)\s*条", re.MULTILINE)
+_CLAUSE_TITLE_RE = re.compile(r"^\s*第\s*[一二三四五六七八九十百千万零〇\d]+\s*条\s*[（(]?([^（(\n]{0,40})", re.MULTILINE)
 _LEVEL2_NO_RE = re.compile(r"^\s*([一二三四五六七八九十]+)[、.．]")
 _LEVEL2_DOT_RE = re.compile(r"^\s*(\d+(?:\.\d+)+)")
 

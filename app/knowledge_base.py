@@ -161,12 +161,27 @@ def _chunk_markdown(
         label = heading or "正文"
         make_chunk(body, label)
 
+    def drain_carry() -> None:
+        nonlocal carry
+        while carry:
+            body = carry.strip()
+            if not body:
+                carry = ""
+                break
+            label = heading or "正文"
+            make_chunk(body, label)
+            if not carry or carry.strip() == body:
+                # 防御：续接没有推进（极端边界），避免死循环
+                carry = ""
+                break
+
     for line in text.splitlines():
         if _RULE_RE.match(line):
             continue
         match = _HEADING_RE.match(line)
         if match:
             flush()
+            drain_carry()  # 切换标题前排空当前章节余量，防止串章标错出处
             buf = []
             heading = match.group(2).strip()
             continue
@@ -175,18 +190,7 @@ def _chunk_markdown(
             flush()
             buf = []
     flush()
-
-    # 循环结束后仍可能有续接余量（超长且无下一标题的尾部）：持续切分直到清空，
-    # 保证超长正文被完整分成多块，不丢尾字。
-    while carry:
-        body = carry.strip()
-        if not body:
-            break
-        label = heading or "正文"
-        make_chunk(body, label)
-        if not carry or carry.strip() == body:
-            # 防御：续接没有推进（极端边界），避免死循环
-            break
+    drain_carry()
     return chunks
 
 

@@ -122,11 +122,23 @@ def test_chunk_clause_metadata() -> None:
     check("char_end 覆盖全段", ch.char_end == len(ch.text), f"{ch.char_end} vs {len(ch.text)}")
 
 
+def test_kb_long_chapter_does_not_bleed_into_next_heading() -> None:
+    """超长章节的续接余量在切换下一标题前必须排空，绝不串到下一章出处。"""
+    ch1 = "第一章长条款内容。" * 240 + "第一章唯一尾标"
+    ch2 = "第二章独立内容，长度足够成块以免被跳过。" * 3
+    text = f"# 第一章\n{ch1}\n# 第二章\n{ch2}"
+    chunks = knowledge_base._chunk_markdown(text, "chapters.md", "core", "", max_chars=800)
+    ch2_chunks = [c for c in chunks if "#第二章" in c["source"]]
+    ch1_chunks = [c for c in chunks if "#第一章" in c["source"]]
+    check("第一章尾标保留在第一章块内", any("第一章唯一尾标" in c["content"] for c in ch1_chunks))
+    check("第一章尾标未串入第二章", all("第一章唯一尾标" not in c["content"] for c in ch2_chunks))
+
+
 def test_chunk_no_clause_blank() -> None:
-    """无条款标识的正文，clause_no 留空。"""
-    pages = [Page(1, "本合同自双方签字盖章之日起生效。")]
+    """无条款标识的正文（含行内引用第3条），clause_no 留空。"""
+    pages = [Page(1, "本合同自双方签字盖章之日起生效，违约责任按本合同第3条约定执行。")]
     chunks = split_pages(pages, chunk_chars=200, overlap=0, max_chunks=10)
-    check("无条款标识 clause_no 为空", chunks[0].clause_no == "", repr(chunks[0].clause_no))
+    check("行内引用不误判为条款标题", chunks[0].clause_no == "", repr(chunks[0].clause_no))
 
 
 def test_split_pages_custom_separators() -> None:
@@ -190,6 +202,7 @@ def main() -> int:
     test_kb_long_clause_no_tail_loss()
     test_kb_oversize_no_char_loss()
     test_kb_short_tail_not_dropped()
+    test_kb_long_chapter_does_not_bleed_into_next_heading()
     test_normalize_row_keeps_empty_cells()
     test_normalize_row_all_empty_kept_by_caller()
     test_large_table_keeps_header_across_chunks()
