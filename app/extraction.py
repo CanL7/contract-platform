@@ -12,23 +12,24 @@ from langchain_openai import ChatOpenAI
 from .chunking import Chunk
 from .errors import PlatformError
 from .llm import strip_thinking
-from . import templates
+from . import grounding, packs, templates
 
 
-def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | None = None) -> str:
-    fields = fields or templates.default_fields()
+def system_prompt(
+    rules: list[dict[str, Any]],
+    fields: list[dict[str, Any]] | None = None,
+    pack_id: str | None = None,
+) -> str:
+    pack = packs.get_pack(pack_id) if pack_id else packs.get_pack(packs.DEFAULT_PACK_ID)
+    spec = pack.extractPrompt
+    fields = fields or templates.default_fields(pack.id)
     lines = [
-        "你是合同信息抽取助手。只从给定文本片段中抽取字段，严格遵守以下分层要求：",
+        spec.role,
         "",
         "【原生底线（最高优先级，任何情况下不得违背；与自定义规则冲突时一律以本层为准）】",
-        "1. 只输出片段中明确出现的信息，不得推测、补全、换算或改写金额与日期。",
-        "2. quote 必须逐字复制片段中的原文，不得改写、概括或用省略号拼接不相邻内容。",
-        "3. 片段中没有提到的字段一律不要输出，不要输出“未提及”“不详”之类的占位值。",
-        "4. 同一字段出现多个取值时，选最明确、最完整的一个；付款方式按分期逐条输出。",
-        "5. 主体名称必须照抄工商全称，不要简写。",
-        "",
-        "【字段定义】",
     ]
+    lines.extend(f"{index}. {rule}" for index, rule in enumerate(spec.baselineRules, 1))
+    lines.extend(["", "【字段定义】"])
     lines.extend(templates.prompt_lines(fields))
     if rules:
         lines.extend([
@@ -40,8 +41,9 @@ def system_prompt(rules: list[dict[str, Any]], fields: list[dict[str, Any]] | No
     return "\n".join(lines)
 
 
-def user_prompt(chunk: Chunk) -> str:
-    return f"以下内容来自合同{chunk.page_label}：\n<text>\n{chunk.text}\n</text>"
+def user_prompt(chunk: Chunk, pack_id: str | None = None) -> str:
+    pack = packs.get_pack(pack_id) if pack_id else packs.get_pack(packs.DEFAULT_PACK_ID)
+    return f"以下内容来自{pack.extractPrompt.docLabel}{chunk.page_label}：\n<text>\n{chunk.text}\n</text>"
 
 
 def parse_json_block(text: str) -> Any:
@@ -76,17 +78,19 @@ class Extractor:
         llm: ChatOpenAI,
         pages: dict[int, str] | None = None,
         fields: list[dict[str, Any]] | None = None,
+        pack_id: str | None = None,
     ):
         self.llm = llm
         self.pages = pages or {}
-        self.fields = fields or templates.default_fields()
+        self.pack_id = pack_id or packs.DEFAULT_PACK_ID
+        self.fields = fields or templates.default_fields(self.pack_id)
         self.labels = templates.labels_map(self.fields)
         self._model = templates.structured_model(self.fields)
         self._structured = llm.with_structured_output(self._model, method="function_calling")
 
     def extract_chunk(self, chunk: Chunk, rules: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        system = system_prompt(rules, self.fields)
-        messages = [SystemMessage(system), HumanMessage(user_prompt(chunk))]
+        system = system_prompt(rules, self.fields, self.pack_id)
+        messages = [SystemMessage(system), HumanMessage(user_prompt(chunk, self.pack_id))]
         try:
             hits = list(self._structured.invoke(messages).fields)
         except Exception:
@@ -104,14 +108,24 @@ class Extractor:
             page = getattr(hit, "page", None)
             if not isinstance(page, int) or not (chunk.page_start <= page <= chunk.page_end):
                 page = chunk.page_start
-            results.append({"key": key, "value": value, "quote": quote, "page": page,
-                            "chunk": chunk.index, "verified": True, "reason": "",
-                            "offsetStart": None, "offsetEnd": None})
+            evidence = grounding.locate_quote(quote, self.pages, hint_page=page)
+            # 未通过 grounding 的抽取结果不丢弃：保留字段但如实标 verified=False，供前端提示
+            results.append({
+                "key": key,
+                "value": value,
+                "quote": quote,
+                "page": evidence["page"] if evidence["verified"] and evidence["page"] is not None else page,
+                "chunk": chunk.index,
+                "verified": evidence["verified"],
+                "reason": "" if evidence["verified"] else "原文引用未在页面中定位",
+                "offsetStart": evidence["offsetStart"],
+                "offsetEnd": evidence["offsetEnd"],
+            })
         return results
 
     def _fallback(self, system: str, chunk: Chunk):
         keys = "、".join(item["key"] for item in self.fields)
-        prompt = (f"{user_prompt(chunk)}\n\n只输出 JSON："
+        prompt = (f"{user_prompt(chunk, self.pack_id)}\n\n只输出 JSON："
                   '{"fields":[{"key":"字段名","value":"字段值","quote":"原文引用","page":页码}]}，'
                   f"其中 key 只能取这些值之一：{keys}。"
                   '没有内容时输出 {"fields":[]}。不要输出解释。')
@@ -128,7 +142,9 @@ class Extractor:
 def _score(hit: dict[str, Any], fields: list[dict[str, Any]]) -> float:
     text = f"{hit['value']} {hit['quote']}"
     keywords = sum(1 for word in templates.keywords_for(hit["key"], fields) if word in text)
-    return keywords * 2 + min(len(hit["value"]), 200) / 60 + min(len(hit["quote"]), 200) / 80
+    verified_bonus = 1.0 if hit.get("verified") else 0.0
+    return (keywords * 2 + min(len(hit["value"]), 200) / 60
+            + min(len(hit["quote"]), 200) / 80 + verified_bonus)
 
 
 def merge(
@@ -162,6 +178,10 @@ def merge(
             "quote": best["quote"],
             "page": best["page"],
             "candidates": len(items),
+            "verified": bool(best.get("verified", True)),
+            "reason": str(best.get("reason") or ""),
+            "offsetStart": best.get("offsetStart"),
+            "offsetEnd": best.get("offsetEnd"),
         }
     missing = [item["key"] for item in fields if item["key"] not in result]
     return result, [], missing

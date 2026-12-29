@@ -34,6 +34,15 @@ def strip_thinking(text: str) -> str:
     return _THINK_TAG.sub("", text or "").strip()
 
 
+def review_max_chars(choice: ModelChoice) -> int:
+    """审查正文字符上限：本地 Ollama 按 num_ctx 收缩（4000~5000 字）防止静默截断。"""
+    from .config import CONFIG
+
+    if choice.provider_name == "ollama":
+        return min(5000, max(4000, int(_OLLAMA_NUM_CTX * 0.55)))
+    return int(CONFIG.get("reviewMaxChars", 16000))
+
+
 def is_retryable_error(exc: BaseException) -> bool:
     """区分可重试（限流/5xx/超时/连接抖动）与不可重试（鉴权/参数/模型不存在）错误。"""
     if isinstance(exc, (TimeoutError, ConnectionError, APITimeoutError, APIConnectionError)):

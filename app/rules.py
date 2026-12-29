@@ -7,11 +7,15 @@ from typing import Any
 
 from rank_bm25 import BM25Plus
 
-from . import store
+from . import packs, store
 from .errors import PlatformError
 from .fields import FIELD_KEYWORDS, FIELD_LABELS
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]+")
+_ALLOW_RE = re.compile(r"允许|可以|可按|能够")
+_FORBID_RE = re.compile(r"不得|禁止|不允许|不可|严禁")
+_RATIO_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(?:%|％|‰|万分之|百分之)")
+_LIMIT_RE = re.compile(r"(?:不超过|最多|上限|封顶|最低|不少于)\s*(\d+(?:\.\d+)?)")
 
 DEFAULT_RULES = [
     ("金额照抄原文", "合同金额必须逐字照抄原文，保留币种和大小写写法，不得换算或取整。", ["amount"]),
@@ -45,25 +49,112 @@ class ImportResult(list):
         self.conflicts: list[dict[str, Any]] = []
 
 
-def seed_defaults() -> None:
-    if store.list_rules():
-        return
-    for title, content, fields in DEFAULT_RULES:
-        store.create_rule({
-            "title": title,
-            "content": content,
-            "fields": fields,
-            "scope": "general",
-            "status": "active",
-            "source": {"type": "builtin", "note": "平台内置抽取规范，可停用"},
+def _get_pack_safe(pack_id: str | None = None):
+    """取场景包配置；包不存在/坏包时降级回契约包，避免规则校验因配置问题崩溃。"""
+    try:
+        return packs.get_pack(pack_id)
+    except PlatformError:
+        return packs.get_pack(packs.DEFAULT_PACK_ID)
+
+
+def _legal_fields(pack_id: str | None = None) -> set[str]:
+    """合法字段集合 = 当前 Pack 默认字段 + 数据库已有模板字段。"""
+    pack = _get_pack_safe(pack_id)
+    legal = {field.key for field in pack.defaultTemplate.fields}
+    for template in store.list_templates():
+        for field in template.get("fields") or []:
+            if field.get("key"):
+                legal.add(str(field["key"]))
+    return legal
+
+
+def _pack_scopes(pack_id: str | None = None) -> list[str]:
+    return [scope.key for scope in _get_pack_safe(pack_id).scopes]
+
+
+def _pack_field_specs(pack_id: str | None = None) -> dict[str, Any]:
+    return {field.key: field for field in _get_pack_safe(pack_id).defaultTemplate.fields}
+
+
+def _generic_fields(pack_id: str | None = None) -> set[str]:
+    return {key for key, spec in _pack_field_specs(pack_id).items() if spec.generic}
+
+
+def _opposing_signals(left: str, right: str) -> bool:
+    """判断两条规则是否出现正反表述或不同比例/上限数值的互斥信号。"""
+    if ((_ALLOW_RE.search(left) and _FORBID_RE.search(right))
+            or (_FORBID_RE.search(left) and _ALLOW_RE.search(right))):
+        return True
+    left_ratios = set(_RATIO_RE.findall(left))
+    right_ratios = set(_RATIO_RE.findall(right))
+    if left_ratios and right_ratios and left_ratios != right_ratios:
+        return True
+    left_limits = set(_LIMIT_RE.findall(left))
+    right_limits = set(_LIMIT_RE.findall(right))
+    return bool(left_limits and right_limits and left_limits != right_limits)
+
+
+def find_pack_conflicts(
+    text: str,
+    pack_id: str | None = None,
+    fields: list[str] | None = None,
+    exclude_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """按 pack_id 隔离的冲突检测：复用 rule_history.find_conflicts，并补充同字段互斥信号。"""
+    from . import rule_history
+
+    pid = (pack_id or packs.DEFAULT_PACK_ID).strip() or packs.DEFAULT_PACK_ID
+    pool = [
+        rule for rule in store.list_rules(pack_id=pid, kind="all", status="active")
+        if rule["id"] != exclude_id
+    ]
+    hits = rule_history.find_conflicts(text, pool)
+    field_set = set(fields or [])
+    for rule in pool:
+        if not (field_set & set(rule.get("fields") or [])):
+            continue
+        if not _opposing_signals(text, str(rule.get("content") or "")):
+            continue
+        if any(item["ruleId"] == rule["id"] for item in hits):
+            continue
+        hits.append({
+            "ruleId": rule["id"],
+            "title": rule.get("title", ""),
+            "similarity": round(rule_history._similarity(text, str(rule.get("content") or "")), 3),
+            "kind": "suspected_conflict",
+            "reason": "同字段存在互斥表述或不同比例/上限数值",
         })
+    hits.sort(key=lambda item: item["similarity"], reverse=True)
+    return hits
+
+
+def seed_defaults() -> None:
+    """按各 Pack 的 defaultExtractRules 注入内置抽取规则（幂等）。"""
+    for pack in packs.list_packs():
+        if not pack.defaultExtractRules:
+            continue
+        if store.list_rules(pack_id=pack.id, kind="extract"):
+            continue
+        scope = pack.scopes[0].key if pack.scopes else "general"
+        for seed in pack.defaultExtractRules:
+            store.create_rule({
+                "packId": pack.id,
+                "title": seed.title,
+                "content": seed.content,
+                "fields": seed.fields,
+                "scope": scope,
+                "status": "active",
+                "source": {"type": "builtin", "note": "平台内置抽取规范，可停用"},
+            })
 
 
 def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
     content = str(payload.get("content") or "").strip()
     if len(content) < 4:
         raise PlatformError(400, "invalid_rule", "规则内容至少 4 个字")
-    fields = [name for name in payload.get("fields") or [] if name in FIELD_LABELS]
+    pack_id = str(payload.get("packId") or packs.DEFAULT_PACK_ID).strip() or packs.DEFAULT_PACK_ID
+    legal = _legal_fields(pack_id)
+    fields = [name for name in payload.get("fields") or [] if name in legal]
     status = str(payload.get("status") or "draft")
     if status not in ("draft", "active", "disabled"):
         status = "draft"
@@ -71,7 +162,10 @@ def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
     severity = str(payload.get("severity") or "medium").strip() or "medium"
     if severity not in ("high", "medium", "low"):
         severity = "medium"
-    pack_id = str(payload.get("packId") or "contract").strip() or "contract"
+    scope = str(payload.get("scope") or "general")
+    scopes = _pack_scopes(pack_id)
+    if scopes and scope not in scopes:
+        scope = scopes[0]
     check_config = payload.get("checkConfig")
     if check_config is not None and not isinstance(check_config, dict):
         raise PlatformError(400, "invalid_rule", "checkConfig 必须是对象")
@@ -82,7 +176,7 @@ def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
         "checkConfig": check_config,
         "title": str(payload.get("title") or content[:24]).strip(),
         "content": content,
-        "scope": str(payload.get("scope") or "general"),
+        "scope": scope,
         "fields": fields,
         "source": payload.get("source") or {},
         "status": status,
@@ -91,7 +185,15 @@ def _sanitize(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def create(payload: dict[str, Any]) -> dict[str, Any]:
-    return store.create_rule(_sanitize(payload))
+    sanitized = _sanitize(payload)
+    conflicts = find_pack_conflicts(
+        sanitized["content"], sanitized["packId"], sanitized["fields"]
+    )
+    # 疑似冲突时默认保持 draft，待人工确认，防止两条互斥规则同时生效
+    if conflicts and sanitized["status"] == "active":
+        sanitized["status"] = "draft"
+    rule = store.create_rule(sanitized)
+    return {**rule, "conflicts": conflicts}
 
 
 def update(rule_id: str, patch: dict[str, Any]) -> dict[str, Any]:
@@ -101,13 +203,18 @@ def update(rule_id: str, patch: dict[str, Any]) -> dict[str, Any]:
     if not existing:
         raise PlatformError(404, "rule_not_found", "规则不存在")
     merged = _sanitize({**existing, **patch})
+    conflicts = find_pack_conflicts(
+        merged["content"], merged["packId"], merged["fields"], exclude_id=rule_id
+    )
+    if conflicts and merged["status"] == "active":
+        merged["status"] = "draft"
     changed = [key for key in merged if merged.get(key) != existing.get(key)]
     updated = store.update_rule(rule_id, merged)
     # 只在确有变更且写库成功后才留快照：避免“无实质变更”刷版本号，
     # 也避免写库失败时留下一条不存在的变更记录。
     if changed and updated:
         rule_history.record_version(rule_id, existing, "变更字段：" + "、".join(changed))
-    return updated or {}
+    return {**(updated or {}), "conflicts": conflicts}
 
 
 def delete(rule_id: str) -> None:
@@ -115,16 +222,25 @@ def delete(rule_id: str) -> None:
         raise PlatformError(404, "rule_not_found", "规则不存在")
 
 
-def import_text(text: str, scope: str, fields: list[str], source: dict[str, Any]) -> ImportResult:
+def import_text(
+    text: str,
+    scope: str,
+    fields: list[str],
+    source: dict[str, Any],
+    pack_id: str | None = None,
+) -> ImportResult:
     from . import rule_history  # 延迟导入，避免与 rule_history 循环依赖
 
+    pid = (pack_id or packs.DEFAULT_PACK_ID).strip() or packs.DEFAULT_PACK_ID
+    legal = _legal_fields(pid)
+    fields = [name for name in (fields or []) if name in legal]
     blocks = [block.strip() for block in re.split(r"\n\s*\n", text or "") if block.strip()]
     if len(blocks) < 2:
         blocks = [line.strip() for line in (text or "").splitlines() if len(line.strip()) >= 8]
     result = ImportResult()
     seen: set[str] = set()
-    # 规则库只在循环前取一次；本批次新入库的追加进这个列表，避免每条都重读重分词
-    pool = store.list_rules()
+    # 只在当前 pack 内取已有规则；本批次新入库的追加进这个列表，避免每条都重读重分词
+    pool = store.list_rules(pack_id=pid, kind="all")
     for block in blocks:
         normalized = re.sub(r"^\s*[（(]?\d+[)）.、]\s*", "", block).strip()
         if len(normalized) < 6 or normalized in seen:
@@ -137,8 +253,20 @@ def import_text(text: str, scope: str, fields: list[str], source: dict[str, Any]
         if duplicates:
             result.skipped.append({"content": normalized, "matches": duplicates})
             continue
+        for rule in pool:
+            if not (set(fields) & set(rule.get("fields") or [])):
+                continue
+            if _opposing_signals(normalized, str(rule.get("content") or "")):
+                if not any(item["ruleId"] == rule["id"] for item in conflicts):
+                    conflicts.append({
+                        "ruleId": rule["id"],
+                        "title": rule.get("title", ""),
+                        "similarity": round(rule_history._similarity(normalized, str(rule.get("content") or "")), 3),
+                        "kind": "suspected_conflict",
+                    })
 
         rule = store.create_rule({
+            "packId": pid,
             "title": normalized[:24],
             "content": normalized,
             "scope": scope or "general",
@@ -199,7 +327,9 @@ def _fallback_split(text: str, source: dict[str, Any]) -> list[dict[str, Any]]:
     return candidates
 
 
-def _normalize_candidates(payload: Any, source: dict[str, Any]) -> list[dict[str, Any]]:
+def _normalize_candidates(
+    payload: Any, source: dict[str, Any], pack_id: str | None = None
+) -> list[dict[str, Any]]:
     """把模型输出的 JSON 清洗成合法候选列表，丢弃缺 content 的项。"""
     if isinstance(payload, dict):
         raw = payload.get("candidates")
@@ -208,6 +338,8 @@ def _normalize_candidates(payload: Any, source: dict[str, Any]) -> list[dict[str
     if not isinstance(raw, list):
         return []
 
+    legal = _legal_fields(pack_id)
+    scopes = _pack_scopes(pack_id) or VALID_SCOPES
     candidates: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw:
@@ -218,10 +350,10 @@ def _normalize_candidates(payload: Any, source: dict[str, Any]) -> list[dict[str
             continue
         seen.add(content)
         raw_fields = item.get("fields")
-        fields = [name for name in raw_fields if name in FIELD_LABELS] if isinstance(raw_fields, list) else []
+        fields = [name for name in raw_fields if name in legal] if isinstance(raw_fields, list) else []
         scope = str(item.get("scope") or "general")
-        if scope not in VALID_SCOPES:
-            scope = "general"
+        if scope not in scopes:
+            scope = scopes[0]
         try:
             confidence = float(item.get("confidence", 0.8))
         except (TypeError, ValueError):
@@ -265,7 +397,8 @@ def _parse_candidates_payload(content: str) -> Any:
 
 
 def split_candidates(text: str, source: dict[str, Any] | None = None,
-                     model_alias: str | None = None, llm: Any = None) -> dict[str, Any]:
+                     model_alias: str | None = None, llm: Any = None,
+                     pack_id: str | None = None) -> dict[str, Any]:
     """把规范文档用 LLM 拆成规则候选，仅返回不入库。
 
     - llm 可注入（测试用 mock）；不传时按平台配置构建本地模型。
@@ -287,13 +420,19 @@ def split_candidates(text: str, source: dict[str, Any] | None = None,
         from .llm import build_llm
         client = build_llm(resolve_model(model_alias), int(CONFIG["maxTokens"]))
 
+    pack = _get_pack_safe(pack_id)
+    scopes = [scope.key for scope in pack.scopes] or list(VALID_SCOPES)
+    split_prompt = SPLIT_SYSTEM_PROMPT.replace(
+        "general / procurement / service / lease", " / ".join(scopes)
+    )
+    field_labels = list(_legal_fields(pack.id))
     prompt = (
-        f"{SPLIT_SYSTEM_PROMPT}\n\n"
-        f"字段列表：{', '.join(FIELD_LABELS)}\n\n"
+        f"{split_prompt}\n\n"
+        f"字段列表：{', '.join(field_labels)}\n\n"
         f"规范文档：\n<text>\n{text}\n</text>"
     )
     from langchain_core.messages import HumanMessage, SystemMessage
-    messages = [SystemMessage(SPLIT_SYSTEM_PROMPT), HumanMessage(prompt)]
+    messages = [SystemMessage(split_prompt), HumanMessage(prompt)]
 
     try:
         from .extraction import parse_json_block
@@ -302,7 +441,9 @@ def split_candidates(text: str, source: dict[str, Any] | None = None,
         except Exception:
             message = client.invoke(messages)
         content = message.content if isinstance(message.content, str) else str(message.content)
-        candidates = _normalize_candidates(_parse_candidates_payload(content), source)
+        candidates = _normalize_candidates(
+            _parse_candidates_payload(content), source, pack_id=pack.id
+        )
         if not candidates:
             return {"candidates": _fallback_split(text, source), "method": "fallback",
                     "warning": "模型未拆出有效规则，已按段落切分"}
@@ -330,17 +471,28 @@ def _custom_field_labels() -> dict[str, set[str]]:
 _GENERIC_FIELDS = {"party_a", "party_b", "contract_title"}
 
 
-def _rule_terms(rule: dict[str, Any], custom_labels: dict[str, set[str]]) -> tuple[list[str], set[str], set[str]]:
+def _rule_terms(
+    rule: dict[str, Any],
+    custom_labels: dict[str, set[str]],
+    pack_id: str | None = None,
+) -> tuple[list[str], set[str], set[str]]:
     """返回规则的检索语料、条款关键词集合与主体关键词集合。"""
+    specs = _pack_field_specs(pack_id)
+    generic_fields = _generic_fields(pack_id)
     terms = tokenize(f"{rule['title']} {rule['content']}")
     strong: set[str] = set()
     generic: set[str] = set()
     for key in rule.get("fields") or []:
-        words = [str(word) for word in FIELD_KEYWORDS.get(key, ())]
-        if key in FIELD_LABELS:
-            words.append(FIELD_LABELS[key])
+        spec = specs.get(key)
+        if spec is not None:
+            words = [str(word) for word in spec.keywords]
+            words.append(spec.label)
+        else:
+            words = [str(word) for word in FIELD_KEYWORDS.get(key, ())]
+            if key in FIELD_LABELS:
+                words.append(FIELD_LABELS[key])
         words.extend(custom_labels.get(key, ()))
-        target = generic if key in _GENERIC_FIELDS else strong
+        target = generic if key in generic_fields else strong
         for word in words:
             # 关键词与正文/查询统一使用 tokenize 的 bigram 粒度，保证 query_set & strong 可命中
             term_list = tokenize(word)
@@ -350,8 +502,12 @@ def _rule_terms(rule: dict[str, Any], custom_labels: dict[str, set[str]]) -> tup
 
 
 def search(text: str, scope: str | None = None, fields: list[str] | None = None,
-           limit: int = 8) -> list[dict[str, Any]]:
-    pool = [rule for rule in store.list_rules(scope=scope, status="active")]
+           limit: int = 8, pack_id: str | None = None,
+           kind: str = "extract") -> list[dict[str, Any]]:
+    pid = (pack_id or packs.DEFAULT_PACK_ID).strip() or packs.DEFAULT_PACK_ID
+    pool = [rule for rule in store.list_rules(
+        scope=scope, status="active", pack_id=pid, kind=kind
+    )]
     if not pool:
         return []
     query = tokenize(text)
@@ -360,7 +516,7 @@ def search(text: str, scope: str | None = None, fields: list[str] | None = None,
 
     query_set = set(query)
     custom_labels = _custom_field_labels()
-    indexed = [(rule, *_rule_terms(rule, custom_labels)) for rule in pool]
+    indexed = [(rule, *_rule_terms(rule, custom_labels, pid)) for rule in pool]
     corpus = [terms for _rule, terms, _strong, _generic in indexed]
     # BM25Plus 带 delta 平滑：小规则库下 IDF 不会退化，分数保留长度与词频区分度
     bm25 = BM25Plus(corpus, delta=1.0)
