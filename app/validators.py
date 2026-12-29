@@ -149,12 +149,13 @@ def _downgrade(status: str, message: str, incomplete_scope: bool) -> tuple[str, 
 
 
 def _cn_int_to_number(text: str) -> int | None:
-    """中文大写/小写整数转阿拉伯数字，支持万/亿分节。"""
+    """中文大写/小写整数转阿拉伯数字，支持万/亿分节与「万亿」连续大单位升位。"""
     if not text:
         return 0
-    total = 0
-    section = 0
-    current = 0
+    total = 0       # 已归并的高位（亿及以上）
+    section = 0     # 当前 4 位分节（万以内）
+    current = 0     # 待归并的数字
+    last_big = 0    # 上一个大单位，用于识别「万亿」等连续大单位
     for ch in text:
         if ch in _CN_DIGITS:
             current = _CN_DIGITS[ch]
@@ -162,10 +163,16 @@ def _cn_int_to_number(text: str) -> int | None:
             section += (current or 1) * _CN_UNITS[ch]
             current = 0
         elif ch in _CN_BIG_UNITS:
+            big = _CN_BIG_UNITS[ch]
             section += current
-            total += section * _CN_BIG_UNITS[ch]
-            section = 0
+            if section == 0 and last_big and big > last_big:
+                # 「万亿」这类连续大单位：低位分节已归 total，直接升位
+                total *= big
+            else:
+                total += section * big
+                section = 0
             current = 0
+            last_big = big
         else:
             return None
     return total + section + current

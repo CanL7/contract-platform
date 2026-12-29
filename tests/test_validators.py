@@ -265,6 +265,40 @@ class DeterministicValidatorsTest(unittest.TestCase):
             results = run_deterministic_rules(rules, {})
             self.assertEqual(len(results), len(rules))
 
+    # ---------------- 10. 人民币大写金额分节换算回归 ----------------
+    def test_chinese_uppercase_amount_multi_section(self) -> None:
+        from app.validators import _cn_int_to_number
+
+        cases = {
+            "壹亿贰仟万": 120_000_000,          # 1.2 亿，亿后「贰仟」归万节再升位
+            "壹亿贰仟": 100_002_000,            # 亿后无万节，直接并入高位
+            "壹亿贰仟万零叁佰": 120_000_300,
+            "贰亿壹仟万": 210_000_000,
+            "壹万亿": 1_000_000_000_000,        # 连续大单位升位
+            "壹万亿贰仟万": 1_000_020_000_000,
+            "壹万贰仟": 12_000,
+            "壹亿零伍万": 100_050_000,
+        }
+        for text, expected in cases.items():
+            self.assertEqual(_cn_int_to_number(text), expected, f"{text} 应按分节换算")
+
+    def test_money_consistency_chinese_uppercase_multi_section(self) -> None:
+        rule = make_rule(
+            "r-money-cn",
+            {"type": "money_consistency", "field": "amount", "tolerance": 0.01},
+            "大小写金额一致",
+        )
+        # 1.2 亿的大写与阿拉伯数字一致 -> pass
+        same = run_deterministic_rule(
+            rule, {"amount": field("人民币壹亿贰仟万元整（小写：120000000元）")}
+        )
+        self.assertEqual(same.status, "pass")
+        # 大写 1.2 亿 vs 小写 12 亿 -> fail
+        diff = run_deterministic_rule(
+            rule, {"amount": field("人民币壹亿贰仟万元整（小写：1200000000元）")}
+        )
+        self.assertEqual(diff.status, "fail")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
